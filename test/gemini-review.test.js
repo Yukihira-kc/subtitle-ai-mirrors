@@ -142,3 +142,13 @@ test('処理失敗・有効期限やURIの欠落した辞書を登録済みと�
     await assert.rejects(review.registerDictionary('例\tれい'), /辞書を登録/);
   }
 });
+
+test('音声を引き継いだ箱は一次認識が空でも同じ16 kHz音声をGeminiに渡す', async () => {
+  const {review,requests} = fixture([{text:'発言',candidates:[{finishReason:'STOP'}]}]);
+  const audio = wav(16000,[-30,24,1500,982]);
+  assert.equal(await review({audio,text:'',continuityAudio:true}),'発言');
+  assert.equal(requests.length,1);
+  assert.deepEqual(Buffer.from(requests[0].contents[0].parts[0].inlineData.data,'base64'),audio);
+  assert.match(requests[0].contents[0].parts[1].text,/一次認識文がありません/);
+  assert.match(requests[0].config.systemInstruction,/断片から語句を推測/);
+});

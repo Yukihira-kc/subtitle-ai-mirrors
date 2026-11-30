@@ -12,6 +12,7 @@
   const stateNames = {
     'awaiting-audio':'音声待ち', queued:'校正待ち', processing:'校正中',
     retrying:'再試行中', 'audio-only':'音声のみ',
+    'no-audio':'新しい音声なし', silence:'無音', 'too-long':'音声が長いため未校正',
   };
   const clock = new Intl.DateTimeFormat('ja-JP', {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
   const at = time => Number.isFinite(time) && Math.abs(time)<=8.64e15 ? clock.format(time) : '';
@@ -151,7 +152,7 @@
     if (!sent) reviewed = note(unacquired ? '未取得' : '未送出');
     else if (!complete) reviewed = sentence(escape(sent))+note('一部送出・差分集計は保留');
     else if (!boxes.length) reviewed = sentence(escape(sent))+note('手入力');
-    else if (boxes.some(box=>box.corrected===null)) reviewed = sentence(escape(sent))+note('音声のみの箱を含むため、AIとの比較対象外');
+    else if (boxes.some(box=>box.corrected===null)) reviewed = sentence(escape(sent))+note('AI校正文がない箱を含むため、AIとの比較対象外');
     else reviewed = compare(boxes.map(box=>box.corrected).join('\n'),sent,totals.human);
     if (sends.some(send=>send.automatic)) reviewed += note('スルーモードの自動送出を含む');
     return `<article class="row">

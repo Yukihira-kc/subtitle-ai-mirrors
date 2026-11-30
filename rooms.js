@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const {pipeline} = require('node:stream');
 const {promisify} = require('util');
 const scrypt = promisify(crypto.scrypt);
 
@@ -61,7 +62,7 @@ module.exports = function installRooms(app, io, createRuntime) {
   }
   app.set('trust proxy',1);
   app.use('/ai/api', (req,res,next)=>{
-    res.set({'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'Content-Type, Authorization','Access-Control-Allow-Methods':'GET, POST, PATCH, DELETE, OPTIONS','Cache-Control':'no-store'});
+    res.set({'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'Content-Type, Authorization, Range','Access-Control-Expose-Headers':'Content-Range, Accept-Ranges','Access-Control-Allow-Methods':'GET, POST, PATCH, DELETE, OPTIONS','Cache-Control':'no-store'});
     if(req.method==='OPTIONS')return res.sendStatus(204);next();
   });
   app.use('/ai/api',require('express').json({limit:'8kb'}));
@@ -115,9 +116,21 @@ module.exports = function installRooms(app, io, createRuntime) {
   app.get('/ai/api/rooms/:id/clips/:clip', (req,res)=>{
     const room=rooms.get(req.params.id);
     if(!room || (room.id!=='practice' && !authorized(room,bearer(req))))return res.sendStatus(403);
-    const clip=room.runtime.clip(Number(req.params.clip),Number(req.query.version));
+    const clip=room.runtime.openClip(Number(req.params.clip),Number(req.query.version),req.query.raw==='1');
     if(!clip)return res.sendStatus(404);
-    res.type('audio/wav').send(clip);
+    let first=0, last=clip.length-1;
+    res.set('Accept-Ranges','bytes');
+    if(req.headers.range) {
+      const ranges=req.range(clip.length);
+      if(!Array.isArray(ranges) || ranges.type!=='bytes' || ranges.length!==1)
+        return res.status(416).set('Content-Range','bytes */'+clip.length).end();
+      first=ranges[0].start;last=ranges[0].end;
+      res.status(206).set('Content-Range',`bytes ${first}-${last}/${clip.length}`);
+    }
+    res.type('audio/wav').set('Content-Length',String(last-first+1));
+    if(req.method==='HEAD')return res.end();
+    // Only this authenticated interval is read, including for long raw recordings.
+    pipeline(clip.stream(first,last),res,()=>{});
   });
   io.use((socket,next)=>{
     // v28 clients without a room can only enter the public practice room.

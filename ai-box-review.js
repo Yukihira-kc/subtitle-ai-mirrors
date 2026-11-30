@@ -32,7 +32,7 @@ async function reviewUntilAbort(review, request) {
   }
 }
 
-function createAiBoxReview({schedule, provider, clip, notify, appendToDraft, onTake, retainReplay, dictionary, timeoutMs=defaultDeadlineMs}) {
+function createAiBoxReview({schedule, provider, clip, audioInfo, notify, appendToDraft, onTake, retainReplay, dictionary, timeoutMs=defaultDeadlineMs}) {
   const entries = new Map();
   const lifetime = new AbortController();
   const deadlineMs = Number.isSafeInteger(timeoutMs) && timeoutMs >= 100 && timeoutMs <= 60_000
@@ -42,12 +42,18 @@ function createAiBoxReview({schedule, provider, clip, notify, appendToDraft, onT
 
   function status(entry) {
     return {aiStatus:entry.state, aiError:entry.error, attempt:entry.attempt,
-      delivered:entry.delivered, acquired:entry.id <= acquiredId};
+      delivered:entry.delivered, acquired:entry.id <= acquiredId, ...(entry.skipReason && {skipReason:entry.skipReason})};
+  }
+
+  function draftText(entry) {
+    if (entry.skipReason === 'too-long' || entry.skipReason === 'no-audio') return entry.original.trim() ? entry.original : '';
+    return entry.corrected;
   }
 
   function card(entry) {
-    const {id, version, approx, delivered, corrected} = entry;
-    return {id, version, approx, text:delivered ? corrected : '', audio:!!clip(id,version), ...status(entry)};
+    const {id, version, approx, delivered} = entry;
+    return {id, version, approx, text:delivered ? draftText(entry) : '',
+      ...audioInfo(id,version), ...status(entry)};
   }
 
   function update(entry) { notify(card(entry)); }
@@ -64,7 +70,7 @@ function createAiBoxReview({schedule, provider, clip, notify, appendToDraft, onT
 
   async function run(entry, review) {
     if (lifetime.signal.aborted) return;
-    const audio = clip(entry.id,entry.version);
+    let audio;
     for (let attempt = 1; attempt <= 2; attempt++) {
       entry.attempt = attempt;
       entry.state = attempt === 1 ? 'processing' : 'retrying';
@@ -72,8 +78,10 @@ function createAiBoxReview({schedule, provider, clip, notify, appendToDraft, onT
       const deadline = AbortSignal.timeout(attempt === 1 ? deadlineMs : Math.min(60_000,deadlineMs * 2));
       const signal = AbortSignal.any([lifetime.signal,deadline]);
       try {
+        audio ??= await clip(entry.id,entry.version);
+        if (!audio) throw new Error('Recording is unavailable');
         const activeDictionary = entry.dictionary?.expiresAt > Date.now() ? entry.dictionary : undefined;
-        const corrected = await reviewUntilAbort(review,{audio,text:entry.original,signal,dictionary:activeDictionary});
+        const corrected = await reviewUntilAbort(review,{audio,text:entry.original,signal,dictionary:activeDictionary,continuityAudio:audioInfo(entry.id,entry.version).rawAudio===true});
         signal.throwIfAborted();
         if (typeof corrected !== 'string' || !corrected.trim()) throw new Error('Empty Gemini result');
         entry.corrected = corrected.trim();
@@ -95,17 +103,23 @@ function createAiBoxReview({schedule, provider, clip, notify, appendToDraft, onT
   return {
     get available() { return !!provider(); },
     get acquiredId() { return acquiredId; },
-    accept({id,version,approx,text,recognition=null}) {
-      const entry = {id,version,approx,original:text,recognition,corrected:'',error:'',state:'queued',attempt:0,delivered:false,
+    accept({id,version,approx,text,recognition=null,skipReason=null}) {
+      const entry = {id,version,approx,original:text,recognition,skipReason,corrected:'',error:'',state:'queued',attempt:0,delivered:false,
         dictionary:dictionary?.()};
       entries.set(id,entry);
+      if (skipReason) {
+        entry.state = text.trim() || skipReason === 'silence' ? 'ready' : 'audio-only';
+        entry.dictionary = undefined;
+        releaseInOrder(entry);
+        return;
+      }
       update(entry);
       const review = provider();
       schedule(() => run(entry,review));
     },
     comparisonBoxes() {
-      return [...entries.values()].map(({id,original,corrected,recognition,state})=>
-        ({id,original,corrected:corrected || null,recognition,state}));
+      return [...entries.values()].map(({id,original,corrected,recognition,state,skipReason})=>
+        ({id,original,corrected:corrected || null,recognition,state:skipReason || state}));
     },
     list() { return [...entries.values()].map(card); },
     status(id) { const entry = entries.get(id); return entry && status(entry); },
@@ -115,10 +129,11 @@ function createAiBoxReview({schedule, provider, clip, notify, appendToDraft, onT
       if (!entry?.delivered || (id !== acquiredId && id !== acquiredId + 1))
         return {ok:false,error:'デスクが送った順に、次の箱を取得してください。'};
       if (id !== acquiredId) {
-        if (entry.state === 'ready') appendToDraft(id,entry.corrected);
+        const text = draftText(entry);
+        if (text) appendToDraft(id,text,entry.skipReason ? 'デスク' : 'Gemini');
         if (acquiredId) retainReplay(acquiredId);
         acquiredId = id;
-        onTake?.(id,entry.state === 'audio-only');
+        onTake?.(id,!text);
         update(entry);
       }
       return {ok:true,box:card(entry)};

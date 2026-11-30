@@ -672,3 +672,96 @@ test('比較ログは校閲だけが取得し、認識・入力原稿・校正�
   assert.equal(log.groups[0].sends[0].automatic,false);
   assert.equal(typeof log.groups[0].sends[0].at,'number');
 });
+
+test('収録原音の範囲を順に保ち、GeminiとF2のWAVを同一にし、空の原稿・無音・録音なしも取得できる', {timeout:12000}, async t => {
+  const app = await startServer(t,{GEMINI_REVIEW_TIMEOUT_MS:'160'});
+  const room = await app.room('連続した原音',{mode:'complete-ai'});
+  const [desk, editor] = await Promise.all([app.connect(room),app.connect(room)]);
+  await joinGeminiDesk(desk);
+  const admission = await call(editor,'joinReviewer',reviewer);
+  const session = 'c39ac70b-fbd1-46b2-addb-6b7741633f69';
+  const pcm = Buffer.alloc(2*24000);
+  for(let i=0;i<24000;i++){
+    if(i<400 || i>=22800)pcm.writeInt16LE(i%1024-500,2*i);
+  }
+  const uploaded = await call(desk,'deskPcm',{session,start:0,pcm});
+  assert.equal(uploaded.ok,true,JSON.stringify(uploaded));
+  const specs = [
+    {start:0,end:400,playStart:0,text:'再試行で復旧する原文'},
+    {start:400,end:16400,playStart:400,text:'',silenceOnly:true},
+    {start:16400,end:24000,playStart:22800,text:''},
+    {start:24000,end:24000,playStart:24000,text:'追加原稿'},
+  ];
+  const inOrder = waitForBox(editor,box=>box.id===4 && box.delivered);
+  for(const [index,{text,...range}] of specs.entries()){
+    const result=await call(desk,'publishBox',{key:'range/'+index,version:1,forReview:true,text,
+      audioRange:{session,silenceOnly:false,...range}});
+    assert.equal(result.ok,true,JSON.stringify(result));
+  }
+  await inOrder;
+  const calls=await app.geminiCalls();
+  assert.deepEqual(calls.map(c=>c.text).sort(),['','再試行で復旧する原文','再試行で復旧する原文'].sort());
+  const url=id=>app.url+'/ai/api/rooms/'+room.room.id+'/clips/'+id+'?version=1';
+  const opts={headers:authorization(room.token)};
+  const data=async(id,raw)=>{
+    const r=await fetch(url(id)+(raw?'&raw=1':''),opts);assert.equal(r.status,200);
+    return Buffer.from(await r.arrayBuffer());
+  };
+  const originals=await Promise.all([1,2,3].map(id=>data(id,true)));
+  assert.deepEqual(Buffer.concat(originals.map(w=>w.subarray(44))),pcm);
+  const normal=await data(3,false);
+  assert.deepEqual(normal.subarray(44),pcm.subarray(22800*2));
+  assert.equal(sha256(normal),calls.find(c=>c.text==='').digest);
+  assert.equal(sha256(await data(1,false)),calls.find(c=>c.text==='再試行で復旧する原文').digest);
+  assert.equal((await fetch(url(2),opts)).status,404);
+  assert.equal((await fetch(url(3)+'&raw=1')).status,403);
+  assert.equal((await fetch(url(4)+'&raw=1',opts)).status,404);
+  const partial=await fetch(url(3)+'&raw=1',{headers:{...opts.headers,Range:'bytes=40-275'}});
+  assert.equal(partial.status,206);
+  assert.equal(partial.headers.get('content-range'),'bytes 40-275/'+originals[2].length);
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()),originals[2].subarray(40,276));
+  assert.equal((await fetch(url(3),{headers:{...opts.headers,Range:'bytes=9000000-'}})).status,416);
+  const take=id=>call(editor,'takeAiReviewBox',{id,session:admission.session});
+  assert.equal((await take(2)).ok,false);
+  assert.equal((await take(1)).box.rawAudio,true);
+  const silent=(await take(2)).box;
+  assert.equal(silent.skipReason,'silence');assert.equal(silent.audio,false);assert.equal(silent.rawAudio,true);
+  assert.equal((await take(3)).box.text,'校正：');
+  const typeOnly=(await take(4)).box;
+  assert.equal(typeOnly.skipReason,'no-audio');assert.equal(typeOnly.text,'追加原稿');assert.equal(typeOnly.audio,false);
+  const snapshot=await call(editor,'getComparisonLog',{});
+  assert.equal(snapshot.log.boxes[3].corrected,null);
+  assert.equal(snapshot.log.boxes[3].state,'no-audio');
+});
+
+test('8 MiBを超える発言もひとつの箱で原音・通常再生と原稿を取得できる', {timeout:16000}, async t => {
+  const app=await startServer(t);
+  const room=await app.room('長い発言',{mode:'complete-ai'});
+  const [desk,editor]=await Promise.all([app.connect(room),app.connect(room)]);
+  await joinGeminiDesk(desk);
+  const admission=await call(editor,'joinReviewer',reviewer);
+  const session='0ba77147-0b31-4f31-84db-cfca01f0aafe';
+  const packet=Buffer.alloc(64*1024,37);
+  const size=8*1024*1024;
+  for (let start=0;start<size;start+=packet.length) {
+    const result=await call(desk,'deskPcm',{session,start:start/2,pcm:packet});
+    assert.equal(result.ok,true,JSON.stringify(result));
+  }
+  const original='長い発言の原稿';
+  const payload={key:'large/1',version:1,forReview:true,text:original,
+    audioRange:{session,start:0,end:size/2,playStart:0,silenceOnly:false}};
+  const published=await call(desk,'publishBox',payload);
+  assert.equal(published.ok,true,JSON.stringify(published));
+  const take=await call(editor,'takeAiReviewBox',{id:1,session:admission.session});
+  assert.equal(take.ok,true);
+  assert.equal(take.box.text,original);
+  assert.deepEqual([take.box.audio,take.box.rawAudio,take.box.skipReason],[true,true,'too-long']);
+  for(const raw of ['', '&raw=1']) {
+    const response=await fetch(app.url+'/ai/api/rooms/'+room.room.id+'/clips/1?version=1'+raw,{
+      headers:{...authorization(room.token),Range:'bytes=-128'}});
+    assert.equal(response.status,206);
+    assert.equal(response.headers.get('content-range'),'bytes '+(size+44-128)+'-'+(size+43)+'/'+(size+44));
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),packet.subarray(0,128));
+  }
+  assert.deepEqual(await app.geminiCalls(),[]);
+});

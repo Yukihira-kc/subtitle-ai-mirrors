@@ -109,10 +109,11 @@ const ai=mode==='complete-ai'?createAiBoxReview({
   timeoutMs:Number(process.env.GEMINI_REVIEW_TIMEOUT_MS),
   provider:()=>provider?.review,
   dictionary:()=>dictionary,
-  clip:(id,version)=>boxes.clip(id,version),
+  clip:(id,version)=>boxes.readAiClip(id,version),
+  audioInfo:(id,version)=>boxes.audioInfo(id,version),
   notify:card=>{boxes.refresh(card.id);io.to(reviewChannel).emit('aiReviewBox',card);},
-  appendToDraft:(boxId,text)=>{
-    const item={id:++seq,key:'Gemini',boxId,text,at:Date.now()};
+  appendToDraft:(boxId,text,key)=>{
+    const item={id:++seq,key,boxId,text,at:Date.now()};
     reviewerDraft.append(item);
     io.to(reviewChannel).emit('reviewItem',item);
   },
@@ -362,7 +363,7 @@ function connect(s){
   });
   s.on('disconnect',()=>{outputs.delete(s.id);if(reviewer===s.id)reviewer=null;if(authority()!==displayAuthority)resetClock();removeSocketFromRole(s);});
 }
-return {connect,clip:boxes.clip,dispose(){disposed=true;clearDeskCredentials();dictionary=null;ai?.dispose();boxes.dispose();receipts.clear();if(displayTimer)clearTimeout(displayTimer);waiting.length=0;raw.length=0;history.length=0;requests.clear();}};
+return {connect,openClip:boxes.openClip,dispose(){disposed=true;clearDeskCredentials();dictionary=null;ai?.dispose();boxes.dispose();receipts.clear();if(displayTimer)clearTimeout(displayTimer);waiting.length=0;raw.length=0;history.length=0;requests.clear();}};
 }
 require('./rooms')(app,io,createRoomRuntime);
 const PORT=Number(process.env.PORT??3001);

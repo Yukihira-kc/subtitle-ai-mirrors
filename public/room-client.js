@@ -2,7 +2,7 @@
 const deskSocket = SubtitleConnection.connect();
 let deskListener, currentDeskState, deskOnline = false;
 let deskMode = 'standard';
-let comparisonLogAvailable = false;
+let comparisonLogAvailable = false, deskAudioContinuity = false;
 let haveSnapshot = false, deskRetry, resolveRoomReady;
 let deskConnection = {type:'waiting',message:'デスクに接続中…'};
 const roomReady = new Promise(resolve => {resolveRoomReady=resolve;});
@@ -54,6 +54,7 @@ function joinDesk(socketId) {
       return;
     }
     deskMode=result.mode || deskMode;
+    deskAudioContinuity=deskMode==='complete-ai' && result.audioContinuity===1 && typeof DeskPcmUpload==='function';
     comparisonLogAvailable=deskMode==='complete-ai' && result.comparisonLogAvailable===true;
     setDeskConnection('ready');
     resolveRoomReady();
@@ -78,6 +79,7 @@ async function roomUpload(meta, blob) {
   if (!deskOnline) await new Promise(resolve=>deskWaiters.push(resolve));
   const result=await deskSocket.timeout(30000).emitWithAck('publishBox',{...meta,clip:blob?await blob.arrayBuffer():null});
   if (!result.ok) throw Object.assign(Error(result.error), {retryable:result.retryable});
+  return result;
 }
 function roomLink(role) {
   const page={desk:'desk.html',A:'index.html',B:'index.html',reviewer:'reviewer.html'}[role];
@@ -90,6 +92,7 @@ async function endDeskRoom() {
   const id=SubtitleConnection.roomId;
   if(id!=='practice') {
     await SubtitleConnection.api('/rooms/'+id,{method:'DELETE',token:SubtitleConnection.token()});
+    if(typeof deskAudioUpload!=='undefined' && deskAudioUpload)await deskAudioUpload.journal.clear().catch(()=>{});
     SubtitleConnection.remember(id,'');
   }
   location.replace('/rooms.html');

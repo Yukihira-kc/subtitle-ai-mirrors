@@ -15,6 +15,7 @@
   <section class="recognition-settings" aria-label="音声認識の設定">
     <div class="control-row">
       <label>認識エンジン <select id="engine" autocomplete="off"><option value="vosk">Vosk（無料練習）</option><option value="F0" selected>Azure Speech（無料 F0）</option><option value="S0">Azure Speech（有料 S0）</option></select></label>
+      <label id="audio-version-row" hidden title="録音前に選べます。録音後は停止し、未送信の原稿を送ってからページを再読み込みすると切り替えられます。">箱の音声 <select id="audio-version" autocomplete="off"><option value="continuous">原音を保持（新版）</option><option value="legacy">従来版</option></select></label>
       <label id="region-row" hidden>リージョン <input id="region" placeholder="japaneast" autocomplete="off"></label>
       <label>Speech キー <input id="key" type="password" autocomplete="off"></label>
       <a id="speech-key-link" href="https://portal.azure.com/#view/Microsoft_Azure_ProjectOxford/CognitiveServicesHub/~/SpeechServices" target="_blank" rel="noopener noreferrer">Azure APIキーを確認</a>
@@ -56,13 +57,13 @@
     </section>
   </div>
 </main>
-<footer>Speech キーはこのページを閉じると消去されます。音声は選んだプランのAzure Speechリソースに送信します。送信した原稿と音声をこのルームで共有します。</footer>
+<footer>Speech キーはこのページを閉じると消去されます。音声は選んだプランのAzure Speechリソースに送信します。<span id="audio-sharing">送信した原稿と音声をこのルームで共有します。</span></footer>
 
 <script src="/speech-sdk.js"></script><script>
 
 const $=id=>document.getElementById(id);
 
-</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=comparison-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-room.js?v=comparison-1"></script><script src="/speech-usage.js"></script><script>
+</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=continuity-1"></script><script src="/speech-usage.js"></script><script>
 const editor=$('pool');
 let composing=false,confirmedValue='',marks=[],pending=[],editStart=0;
 function appendPending(){
@@ -89,9 +90,9 @@ function syncEdit(){
  marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw()
 }
 editor.onbeforeinput=()=>{if(!composing)editStart=editor.selectionStart};
-editor.oninput=()=>{if(!composing)syncEdit()};
+editor.oninput=()=>{if(!composing){syncEdit();flushStoppedAudio()}};
 editor.addEventListener('compositionstart',()=>{editStart=editor.selectionStart;composing=true;draw()});
-editor.addEventListener('compositionend',()=>{composing=false;syncEdit();for(const args of deferred.splice(0))receive(...args);appendPending();draw()});
+editor.addEventListener('compositionend',()=>{composing=false;syncEdit();for(const args of deferred.splice(0))receive(...args);appendPending();flushStoppedAudio();draw()});
 $('cut').onclick=()=>{
  if(composing)return;
  syncEdit();
@@ -105,9 +106,86 @@ $('cut').onclick=()=>{
  protect(ranges);
  const a=Math.max(0,editor.selectionStart-length),b=Math.max(0,editor.selectionEnd-length);
  editor.setRangeText('',0,length,'start');editor.setSelectionRange(a,b);
- marks.splice(0,length);confirmedValue=editor.value;draw();editor.focus()
+ marks.splice(0,length);confirmedValue=editor.value;flushStoppedAudio();draw();editor.focus()
 };
 let rate=16000,pcm=[],total=0;
+// These positions refer to the PCM captured by this page, independent of SDK utterances.
+let assignedSample=0, stoppedThrough=0;
+const captureRuns=[];
+let audioVersion='continuous', lockedContinuity=null;
+try{
+ if(sessionStorage.getItem(SubtitleConnection.storageKey('azure-box-audio-version'))==='legacy')audioVersion='legacy';
+}catch{}
+function continuityEnabled(){
+ return lockedContinuity ?? (deskMode==='complete-ai' && deskAudioContinuity && audioVersion==='continuous');
+}
+function updateAudioVersion(){
+ const available=deskMode==='complete-ai' && deskAudioContinuity;
+ $('audio-version-row').hidden=!available;
+ $('audio-version').value=audioVersion;
+ $('audio-version').disabled=!available || !deskOnline || !!currentRun || lockedContinuity!==null;
+ $('audio-sharing').textContent=continuityEnabled()
+   ?'録音中の原音をこのルームのサーバーに随時保存します。箱ごとの音声をGeminiと校閲で共有します。'
+   :'送信した原稿と音声をこのルームで共有します。';
+}
+$('audio-version').onchange=()=>{
+ const picker=$('audio-version');
+ if(!picker.disabled && !currentRun && lockedContinuity===null){
+  audioVersion=picker.value==='legacy'?'legacy':'continuous';
+  try{sessionStorage.setItem(SubtitleConnection.storageKey('azure-box-audio-version'),audioVersion)}catch{}
+ }
+ updateAudioVersion();
+};
+function lockAudioVersion(){
+ if(lockedContinuity!==null)return;
+ lockedContinuity=continuityEnabled();
+ updateAudioVersion();
+}
+function startCaptureRun(run){
+ lockAudioVersion();
+ if(!continuityEnabled())return;
+ run.silence=new DeskLeadingSilence();
+ captureRuns.push({start:total,detector:run.silence});
+}
+function captureBlock(run,block){
+ if(!block.length)return;
+ if(run.silence){
+  run.silence.append(block);
+  deskAudioUpload.append(recordingKey,total,block);
+ }else{
+  blockStarts.push(total);pcm.push(block);
+ }
+ total+=block.length;
+}
+function audibleRange(start,end){
+ // An edit can join text across a stop and restart. Do not infer continuous
+ // silence through that break in the recording.
+ for(let i=captureRuns.length-1;i>=0;i--){
+  const run=captureRuns[i];
+  if(start<run.start)continue;
+  if(end>(captureRuns[i+1]?.start ?? total))break;
+  const result=run.detector.range(start-run.start,end-run.start);
+  return {playStart:run.start+result.playStart,silenceOnly:result.silenceOnly};
+ }
+ return {playStart:start,silenceOnly:false};
+}
+function publishRange(box,target){
+ const start=assignedSample;
+ const end=Math.max(start,Math.min(total,Math.round(target)));
+ box.audioRange={session:recordingKey,start,end,...audibleRange(start,end)};
+ if(!publishBox(box,box.ranges))return false;
+ assignedSample=end;
+ lockAudioVersion();
+ return true;
+}
+function flushStoppedAudio(){
+ if(stoppedThrough<=assignedSample || stopping || composing || deferred.length ||
+    pending.length || editor.value.trim())return;
+ const box={id:boxes.length+1,text:'',ranges:[],utterance,owner:null,sent:false,
+   begin:assignedSample/rate,finish:stoppedThrough/rate,approx:false};
+ boxes.push(box);
+ if(!publishRange(box,stoppedThrough))boxes.pop();
+}
 let context,mic,sourceNode,processor,push,recognizer,recording=false,stopping=false;
 let currentRun=null;
 const sdkCall=(method)=>new Promise((resolve,reject)=>method(resolve,reject));
@@ -255,25 +333,30 @@ function release(){
  $('level').value=0;$('stop').disabled=true;
 }
 async function stop(message){
- if(stopping)return;
- const runKey=currentRun?.key || credentials[selectedTier].key;
+ if(stopping||!currentRun)return;
+ const run=currentRun;
+ const runKey=run.key || credentials[selectedTier].key;
+ let stopTimer;
  stopping=true;release();status('認識を終了中');
  try{
   push?.close();
   if(recognizer){
-   await Promise.race([sdkCall((ok,error)=>recognizer.stopContinuousRecognitionAsync(ok,error)),new Promise(resolve=>setTimeout(resolve,4000))]);
+   await Promise.race([sdkCall((ok,error)=>recognizer.stopContinuousRecognitionAsync(ok,error)),new Promise(resolve=>{stopTimer=setTimeout(resolve,4000)})]);
   }
  }catch(e){
   message='認識終了時のエラー '+safeError(e,runKey);
  }
  finally{
+  clearTimeout(stopTimer);
   currentRun=null;
   try{recognizer?.close()}catch(e){
    message=message||'認識終了時のエラー '+safeError(e,runKey);
   }finally{
    recognizer=null;push=null;processor=null;sourceNode=null;mic=null;context=null;
    receive(null,true);
-   stopping=false;lockResource(false);
+   stopping=false;
+   if(run?.silence){stoppedThrough=total;flushStoppedAudio()}
+   lockResource(false);updateAudioVersion();
    showKey();
    setDeskRecognitionBusy(false);
    $('partial').textContent='入力待ち';status(message||'認識終了')
@@ -292,6 +375,14 @@ function boxAudio(box){
  if(box.forReview)return true;
  const prior=boxes[boxes.indexOf(box)-1];
  const valid=box.ranges.filter(r=>Number.isFinite(r.begin)&&r.finish>r.begin);
+ if(continuityEnabled()){
+  // Text comparison logs still describe the selected recognition spans. A
+  // separate immutable range holds all as-yet unassigned original samples.
+  box.begin=valid[0]?.begin ?? assignedSample/rate;
+  box.finish=valid.at(-1)?.finish ?? box.begin;
+  box.approx=valid.some(r=>r.approx);
+  return publishRange(box,valid.length?box.finish*rate:assignedSample);
+ }
  const previousBegin=box.begin,previousFinish=box.finish,previousApprox=box.approx;
  box.begin=Math.max(prior?.finish||0,valid[0]?.begin||0);
  box.finish=Math.max(box.begin,valid.at(-1)?.finish||0);
@@ -392,11 +483,14 @@ $('start').onclick=async()=>{
  }
  if(!window.SpeechSDK){status('Speech SDK の読み込みに失敗しました。');return}
  fields.region=region;fields.key=key;
- const run={start:total,key,engine:selectedTier};currentRun=run;lockResource(true);
+ const run={start:total,key,engine:selectedTier};currentRun=run;lockResource(true);updateAudioVersion();
  setDeskRecognitionBusy(true);status('マイクと Azure に接続中');
  try{
   context=new AudioContext();await context.resume();
-  mic=await navigator.mediaDevices.getUserMedia({audio:$('device').value?{deviceId:{exact:$('device').value}}:true});
+  if(currentRun!==run||stopping)return;
+  const input=await navigator.mediaDevices.getUserMedia({audio:$('device').value?{deviceId:{exact:$('device').value}}:true});
+  if(currentRun!==run||stopping){input.getTracks().forEach(track=>track.stop());return;}
+  mic=input;
   SpeechSDK.Recognizer.enableTelemetry(false);
   const config=SpeechSDK.SpeechConfig.fromSubscription(key,region);
   config.speechRecognitionLanguage='ja-JP';config.outputFormat=SpeechSDK.OutputFormat.Detailed;
@@ -415,12 +509,17 @@ $('start').onclick=async()=>{
    }
    $('partial').textContent='発話を待っています'
   };
-  recognizer.canceled=(_,e)=>{if(currentRun===run && e.reason===SpeechSDK.CancellationReason.Error)stop('Azure Speech 停止 '+e.errorCode+' '+safeError(e.errorDetails,key))};
+  recognizer.canceled=(_,e)=>{
+   if(currentRun===run && !stopping && (e.reason===SpeechSDK.CancellationReason.Error || continuityEnabled()))void stop(e.reason===SpeechSDK.CancellationReason.Error
+    ?'Azure Speech 停止 '+e.errorCode+' '+safeError(e.errorDetails,key):'Azure Speech が認識を終了しました。');
+  };
+  recognizer.sessionStopped=()=>{if(currentRun===run && !stopping && continuityEnabled())void stop('Azure Speech が認識を終了しました。')};
   await sdkCall((ok,error)=>recognizer.startContinuousRecognitionAsync(ok,error));
   if(currentRun!==run||stopping)return;
   if(fields.region===region && fields.key===key){fields.configured=true;showKey();}
   sourceNode=context.createMediaStreamSource(mic);
   processor=context.createScriptProcessor(4096,1,1);
+  startCaptureRun(run);
   const ratio=context.sampleRate/rate;
   let sum=0,count=0,position=0;
   processor.onaudioprocess=e=>{
@@ -430,7 +529,10 @@ $('start').onclick=async()=>{
     peak=Math.max(peak,Math.abs(value));sum+=value;count++;position++;
     if(position>=ratio){output.push(Math.round(Math.max(-1,Math.min(1,sum/count))*32767));position-=ratio;sum=0;count=0}
    }
-   const block=Int16Array.from(output);blockStarts.push(total);pcm.push(block);total+=block.length;push.write(block.buffer);
+   const block=Int16Array.from(output);captureBlock(run,block);
+   try{push.write(block.buffer)}catch(error){
+    void stop('Azure Speech への音声送信が停止しました。'+safeError(error,key));return;
+   }
    $('level').value=peak;status('録音・認識中 '+((total-run.start)/rate).toFixed(1)+' 秒');
   };
   mic.getAudioTracks()[0].onended=()=>stop('入力機器が切断されました。');
@@ -459,8 +561,8 @@ function clip(begin,finish){
  return new Blob([header,raw],{type:'audio/wav'})
 }
 addEventListener('pagehide',event=>{
- if(!event.persisted)return;
  if(currentRun)void stop();
+ if(!event.persisted)return;
  for(const [tier,fields] of Object.entries(credentials)){
   fields.key='';fields.configured=false;
   SpeechUsage.reset(tier,'');
@@ -468,5 +570,6 @@ addEventListener('pagehide',event=>{
  clearConfirmation();showKey();
 });
 draw()
-watchDesk(configureSpeechRegions);
+watchDesk(configureSpeechRegions,updateAudioVersion);
+roomReady.then(updateAudioVersion);
 </script></body></html>

@@ -78,15 +78,17 @@ function createGeminiReview(apiKey, { client } = {}) {
   if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Gemini APIキーを入力してください。');
   const ai = client ?? new GoogleGenAI({ apiKey: apiKey.trim(), vertexai: false });
 
-  async function review({ audio, text, signal, dictionary }) {
+  async function review({ audio, text, signal, dictionary, continuityAudio=false }) {
     signal?.throwIfAborted();
-    if (typeof text !== 'string' || !text.trim() || text.length > maxTextLength) {
+    if (typeof text !== 'string' || (!text.trim() && !continuityAudio) || text.length > maxTextLength) {
       throw new TypeError('校閲用の認識文が正しくありません。');
     }
     const wav = normalizeWav(audio);
+    const source = text.trim() ? 'Azure音声認識文:\n' + text
+      : 'この音声には一次認識文がありません。添付音声を聞き、発言を字幕にしてください。';
     const parts = [
       { inlineData: { data:wav.toString('base64'), mimeType:'audio/wav' } },
-      { text:'Azure音声認識文:\n' + text },
+      { text:source },
     ];
     if (dictionary) {
       if (typeof dictionary.uri !== 'string' || !dictionary.uri.startsWith('https://')) {
@@ -98,7 +100,9 @@ function createGeminiReview(apiKey, { client } = {}) {
       model,
       contents: [{role:'user', parts}],
       config: {
-        systemInstruction:dictionary ? systemInstruction+'\n'+dictionaryInstruction : systemInstruction,
+        systemInstruction:[systemInstruction,
+          continuityAudio && '原稿にない明瞭な発言は原音から補い、単独の語尾や断片から語句を推測して足さないでください。',
+          dictionary && dictionaryInstruction].filter(Boolean).join('\n'),
         // The room queue owns the two attempts and retries the whole WAV.
         automaticContinuation: false,
         httpOptions: { retryOptions: { attempts: 1 } },

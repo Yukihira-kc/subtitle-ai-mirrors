@@ -1,5 +1,7 @@
 'use strict';
 const {boxRecognition} = require('./comparison-log');
+const {Readable} = require('node:stream');
+const {createRawAudioStore} = require('./raw-audio');
 
 const maxClipBytes = 8 * 1024 * 1024;
 const totalLimit = 96 * 1024 * 1024;
@@ -8,10 +10,81 @@ const replayClips = new Map();
 
 module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDesk, onLeaveDesk}={}) {
   const byId = new Map(), byKey = new Map();
+  const recordings = ai ? createRawAudioStore() : null;
   let desk = null;
+  let publishingTail = false;
+  function audioInfo(box) {
+    if (!box?.audioRange) return {audio:!!box?.clip,rawAudio:false};
+    const {start,end,playStart} = box.audioRange;
+    return {audio:end > playStart,rawAudio:end > start};
+  }
+  function findVersion(id, version) {
+    const box = byId.get(id);
+    return box?.version === version ? box : null;
+  }
+  function audioFailure(reply, error) {
+    reply({ok:false,retryable:!!error.retryable,
+      error:error.audioError ? error.message : '録音データを確認してください。',
+      ...(Number.isSafeInteger(error.end) && {end:error.end})});
+  }
+  async function publishRange(socket,data,reply) {
+    const {key,text,version,forReview,pcmTail} = data;
+    if (forReview !== true || data.clip != null)
+      return reply({ok:false,retryable:false,error:'箱の送信形式を確認してください。'});
+    let ownsPublish = false;
+    try {
+      const range = recordings.normalizeRange(data.audioRange,text);
+      const box = byKey.get(key);
+      if (box) {
+        const saved = box.audioRange;
+        if (!saved || saved.session !== range.session || saved.start !== range.start ||
+            saved.end !== range.end || saved.playStart !== range.playStart ||
+            saved.silenceOnly !== range.silenceOnly || box.text !== text || box.version !== version) {
+          return reply({ok:false,retryable:false,error:'同じ送信番号の原稿または音声範囲が一致しません。'});
+        }
+      } else {
+        recordings.checkPosition(range,pcmTail == null);
+      }
+      let skipReason = null;
+      if (range.start === range.end) skipReason = 'no-audio';
+      else if (range.silenceOnly) skipReason = 'silence';
+      else if (44 + (range.end-range.playStart)*2 > maxClipBytes) skipReason = 'too-long';
+      if (!box && !skipReason && !ai.available)
+        return reply({ok:false,retryable:false,error:'デスクでGemini APIキーを設定してください。'});
+
+      if (pcmTail != null) {
+        recordings.validateChunk(range.session,pcmTail.start,pcmTail.pcm);
+        const tailEnd = pcmTail.start + pcmTail.pcm.length/2;
+        if (pcmTail.start > range.end || tailEnd < range.end ||
+            (box && tailEnd > recordings.end(range.session))) {
+          return reply({ok:false,retryable:false,error:'同時に送る録音と箱の末尾が一致しません。'});
+        }
+        publishingTail = ownsPublish = true;
+        // A background upload may already be committing part of the same bytes.
+        // Finish it first, then append() verifies the overlap before writing the rest.
+        const pending = recordings.pendingWrite();
+        if (pending) await pending;
+        if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
+        await recordings.append(range.session,pcmTail.start,pcmTail.pcm);
+        if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
+      }
+      if (!box) {
+        recordings.checkPosition(range);
+        if (!skipReason && !ai.available)
+          return reply({ok:false,retryable:false,error:'デスクでGemini APIキーを設定してください。'});
+        const newBox = {id:byId.size+1,owner:null,sent:false,text,version,approx:!!data.approx,audioRange:range};
+        byId.set(newBox.id,newBox); byKey.set(key,newBox);
+        recordings.assign(range);
+        ai.accept({id:newBox.id,version,text,approx:newBox.approx,
+          recognition:boxRecognition(data.recognition),skipReason});
+      }
+      return reply({ok:true,pcmEnd:recordings.end(range.session)});
+    } catch (error) { return audioFailure(reply,error); }
+    finally { if (ownsPublish) publishingTail = false; }
+  }
   function metadata(box) {
-    const { clip, ...data } = box;
-    return { ...data, audio: !!clip, ...ai?.status(box.id) };
+    const { clip, audioRange, ...data } = box;
+    return { ...data, audio:!!clip, ...(audioRange && audioInfo(box)), ...ai?.status(box.id) };
   }
   function update(box) { broadcast().emit('box', metadata(box)); }
   function release(box) {
@@ -39,23 +112,51 @@ module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDe
       const box=byId.get(id);
       if(box?.clip)replayClips.set(box,()=>{release(box);update(box);ai.refresh(id);});
     },
-    clip(id, version) {
-      const box = byId.get(id);
-      return box?.version === version ? box.clip : null;
+    audioInfo(id, version) { return audioInfo(findVersion(id,version)); },
+    clip(id, version) { return findVersion(id,version)?.clip || null; },
+    async readAiClip(id, version) {
+      const box = findVersion(id,version);
+      if (!box?.audioRange) return box?.clip || null;
+      const wav = recordings.wave(box.audioRange);
+      return wav && wav.length <= maxClipBytes ? wav.buffer() : null;
     },
-    dispose() { for (const box of byId.values()) release(box); byId.clear(); byKey.clear(); },
+    openClip(id, version, raw=false) {
+      const box = findVersion(id,version);
+      if (box?.audioRange) return recordings.wave(box.audioRange,raw);
+      const clip = box?.clip;
+      return clip ? {length:clip.length, stream:(first=0,last=clip.length-1)=>
+        Readable.from([clip.subarray(first,last+1)])} : null;
+    },
+    dispose() { recordings?.dispose(); for (const box of byId.values()) release(box); byId.clear(); byKey.clear(); },
     connect(socket) {
       socket.on('joinDesk', (_, reply) => {
         if (typeof reply !== 'function') return;
         if (canJoinDesk && !canJoinDesk(socket)) return reply({ok:false,error:'校閲担当として接続中です。'});
         if (desk && desk !== socket.id) return reply({ok:false,error:'デスクは接続中です'});
         desk = socket.id;
-        reply({ok:true,mode,comparisonLogAvailable:!!ai});
+        reply({ok:true,mode,comparisonLogAvailable:!!ai,...(recordings && {audioContinuity:1})});
       });
       socket.on('leaveDesk', (_, reply) => {
         if (typeof reply === 'function') reply({ok:leaveDesk(socket)});
       });
       socket.on('disconnect', () => leaveDesk(socket));
+      if (recordings) {
+        socket.on('deskPcmState', async (_, reply) => {
+          if (typeof reply !== 'function') return;
+          if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
+          const sessions = await recordings.state();
+          if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
+          reply({ok:true,sessions});
+        });
+        socket.on('deskPcm', async (data, reply) => {
+          if (typeof reply !== 'function') return;
+          if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
+          try {
+            const end = await recordings.append(data?.session,data?.start,data?.pcm);
+            reply({ok:true,end});
+          } catch (error) { audioFailure(reply,error); }
+        });
+      }
       socket.on('publishBox', (data, reply) => {
         if (typeof reply !== 'function') return;
         if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
@@ -65,9 +166,12 @@ module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDe
           (clip != null && (!Buffer.isBuffer(clip) || clip.length < 44 || clip.length > maxClipBytes))) {
           return reply({ok:false,...(ai&&{retryable:false}),error:'ボックスの内容または音声サイズを確認してください'});
         }
+        if (publishingTail) return reply({ok:false,retryable:true,error:'先の箱の録音を保存中です。'});
+        if (ai && data.audioRange != null) return publishRange(socket,data,reply);
+        if (data.pcmTail != null) return reply({ok:false,retryable:false,error:'箱の送信形式を確認してください。'});
         let box = byKey.get(key);
         if (ai) {
-          // A retry of the same desk action must not order a second inference.
+          if (box?.audioRange) return reply({ok:false,retryable:false,error:'同じ送信番号の音声範囲が一致しません。'});
           if (box) return reply({ok:true});
           if (!ai.available) return reply({ok:false,retryable:false,error:'デスクでGemini APIキーを設定してください。'});
           if (forReview!==true || !clip || !text.trim())

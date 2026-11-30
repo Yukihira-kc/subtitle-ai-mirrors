@@ -6,6 +6,32 @@ const role='デスク';
 let deskConnected=false, switchingEngine=false, deskRecognitionBusy=false;
 let deskConnectionMessage='';
 const recordingKey = crypto.randomUUID();
+const deskAudioUpload = typeof DeskPcmUpload==='function' ? new DeskPcmUpload({
+  journal:new DeskAudioJournal(SubtitleConnection.storageKey('desk-audio-outbox-v1')),
+  call:(event,data)=>deskSocket.timeout(10000).emitWithAck(event,data),
+  connected:()=>deskConnected && deskAudioContinuity,
+  report:message=>{retryError=message;showDelivery();}
+}) : null;
+let recoveryState='new', recoveryRetry;
+function recoverDeskAudio() {
+  if(!deskAudioUpload || !deskAudioContinuity)return;
+  if(recoveryState==='done'){deskAudioUpload.schedule(0);uploadBoxes();return;}
+  if(recoveryState==='loading')return;
+  recoveryState='loading';
+  deskAudioUpload.restore(recordingKey).then(saved=>{
+    for(const meta of saved) {
+      pendingBoxes.set(meta.key,meta);
+      deskAudioUpload.remember(deskAudioUpload.journal.putBox(meta));
+    }
+    recoveryState='done';
+    if(saved.length)deskFeedback='前のデスクの未送信音声を回収しました。Gemini設定後に順番に送ります。';
+    retryError='';uploadBoxes();
+  }).catch(error=>{
+    recoveryState='new';retryError='保存済み原音を再確認します。'+error.message;
+    clearTimeout(recoveryRetry);
+    if(deskConnected)recoveryRetry=setTimeout(recoverDeskAudio,1200);
+  }).finally(()=>{showDelivery();updateDeskControls();});
+}
 const recognitionOutbox = new Map();
 let sendingRecognition=false, recognitionRetry;
 
@@ -126,10 +152,13 @@ addEventListener('pagehide',()=>{
 
 function showDelivery(){
   $('delivery').textContent = deskConnectionMessage || retryError || deskFeedback || (pendingBoxes.size?'音声認識テキストに送信中':'');
+  if(deskAudioUpload?.localSaveFailed){
+    $('delivery').append('　端末への一時保存に失敗しました。再読み込みの前に原音の転送を確認してください。');
+  }
   if(rejectedUpload){
     const {box,message}=rejectedUpload;
     $('delivery').textContent='サーバー未受付「'+box.text.slice(0,28)+'」 '+message+' ';
-    for(const retry of [true,false]){
+    for(const retry of (box.audioRange?[true]:[true,false])){
       const button=document.createElement('button');
       button.type='button';button.textContent=retry?'送信を再試行':'送信待ちから外す';
       button.onclick=()=>{
@@ -147,12 +176,12 @@ function showDelivery(){
 }
 function publishBox(box,ranges) {
   if (deskMode==='complete-ai') {
-    if (!box.audio || box.audio.size<=44) {
+    if (!box.audioRange && (!box.audio || box.audio.size<=44)) {
       deskFeedback='この行に対応する録音がありません。音声が届いてから送るか、行の区切りを修正してください。';
       showDelivery();
       return false;
     }
-    if (box.audio.size>8*1024*1024 || box.text.length>16000) {
+    if ((box.audio?.size||0)>8*1024*1024 || box.text.length>16000) {
       deskFeedback='原稿または録音が1箱の上限を超えました。短い行に区切ってから送ってください。';
       showDelivery();
       return false;
@@ -164,6 +193,10 @@ function publishBox(box,ranges) {
   if (!box.key) box.key=recordingKey+'/'+box.id;
   box.version=(box.version||0)+1;
   pendingBoxes.set(box.key,box);
+  if(box.audioRange){
+    const {key,version,text,approx,forReview,recognition,audioRange}=box;
+    box.localWrite=deskAudioUpload.remember(deskAudioUpload.journal.putBox({key,version,text,approx,forReview,recognition,audioRange}));
+  }
   uploadBoxes();
   return true;
 }
@@ -181,7 +214,14 @@ async function uploadBoxes(){
     const clip=box.audio;
     showDelivery();
     try {
-      await roomUpload(meta,clip);
+      if(box.audioRange){
+        meta.audioRange=box.audioRange;
+        await deskAudioUpload.publish(meta,payload=>roomUpload(payload,null));
+      }else await roomUpload(meta,clip);
+      if(box.audioRange && box.version===version){
+        if(box.localWrite)await box.localWrite;
+        deskAudioUpload.remember(deskAudioUpload.journal.ackBox(key));
+      }
       if(box.version===version)pendingBoxes.delete(key);
       else {pendingBoxes.delete(key);pendingBoxes.set(key,box)}
       retryError='';
@@ -206,14 +246,17 @@ function showDeskBox(box){
     $('boxes').append(row);deskRows.set(box.id,row);
   }
   row.children[0].textContent='#'+box.id;
-  row.children[1].textContent=box.text+(box.audio?'':'　（音声なし）')+(box.approx?'　（音声は前後を含みます）':'');
+  const audioNote=box.audio?'':box.rawAudio?'　（無音・原音あり）':'　（音声なし）';
+  const estimate=box.rawAudio?'　（区切り位置は推定）':'　（音声は前後を含みます）';
+  row.children[1].textContent=box.text+audioNote+(box.approx?estimate:'');
   const state=row.children[2];
   if(deskMode!=='complete-ai'){
     state.textContent=box.sent?'送信済み':box.owner?box.owner+' 取得中':'未取得';
     return;
   }
   if(box.aiStatus==='ready' || box.aiStatus==='audio-only'){
-    const result=box.aiStatus==='ready'?'校正済み':'音声のみ';
+    const skipped={'too-long':'原音で確認','silence':'無音・原音あり','no-audio':'追加音声なし'};
+    const result=skipped[box.skipReason] || (box.aiStatus==='ready'?'校正済み':'音声のみ');
     const receipt=box.acquired?'校閲で取得済み':box.delivered?'校閲で取得可':'先行の箱を待機中';
     state.textContent=result+'・'+receipt;
   }else if(box.aiStatus==='retrying'){
@@ -238,15 +281,15 @@ function applyDeskState(change){
     deskConnectionMessage=change.message;
     syncGeminiConnection();
     updateDeskControls();showDelivery();
-    if(deskConnected){configureDeskLinks();deskDictionary.join(deskMode);sendRecognition();}
+    if(deskConnected){recoverDeskAudio();configureDeskLinks();deskDictionary.join(deskMode);sendRecognition();}
   }
 }
 function draw(){
-  $('cut').disabled=!deskConnected||!geminiAvailable()||switchingEngine||composing||!editor.value.trim();
+  $('cut').disabled=!deskConnected||(deskAudioUpload && deskAudioContinuity && recoveryState!=='done')||!geminiAvailable()||switchingEngine||composing||!editor.value.trim();
 }
 function updateDeskControls(){
   $('engine').disabled=!deskConnected||deskRecognitionBusy||switchingEngine;
-  $('start').disabled=$('engine').disabled||!geminiAvailable();
+  $('start').disabled=$('engine').disabled||!geminiAvailable()||(deskAudioUpload && deskAudioContinuity && recoveryState!=='done');
   draw();
 }
 function setDeskRecognitionBusy(busy){
@@ -301,15 +344,16 @@ function configureDeskLinks(){
    row.append(name,address,copy);$('invitations').append(row);
  }
 }
-function watchDesk(onSnapshot){
+function watchDesk(onSnapshot,onConnection){
  subscribeRoom(change=>{
    if(change.type==='snapshot')onSnapshot?.(change.state);
    applyDeskState(change);
+   if(change.type==='ready' || change.type==='waiting')onConnection?.();
  });
 }
 addEventListener('pageshow',event=>{if(event.persisted)switchingEngine=false;});
 addEventListener('beforeunload',event=>{
- if(!switchingEngine && (pendingBoxes.size || document.getElementById('pool')?.value.trim())){
+ if(!switchingEngine && (pendingBoxes.size || deskAudioUpload?.hasPending() || document.getElementById('pool')?.value.trim())){
    event.preventDefault();event.returnValue='';
  }
 });

@@ -35,13 +35,12 @@ window.ReviewerBoxes = {
       if (!previous) return;
       active = null;
       previous.controller.abort();
-      if (previous.source) {
-        previous.source.onended = null;
-        previous.source.stop();
-        previous.source.disconnect();
+      for (const source of previous.sources) {
+        source.stop();
+        source.disconnect();
       }
-      previous.card.play.textContent = '原音再生';
-      previous.card.play.setAttribute('aria-pressed','false');
+      previous.button.textContent = previous.label;
+      previous.button.setAttribute('aria-pressed','false');
     }
 
     function openOutput() {
@@ -49,36 +48,86 @@ window.ReviewerBoxes = {
       return context.resume();
     }
 
-    async function playClip(card, toggle = true) {
-      const toggleOff = toggle && active?.card === card;
+    function startBuffer(current, buffer, when) {
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      current.sources.add(source);
+      const ended = new Promise(resolve => {
+        source.onended = () => {
+          source.disconnect();
+          current.sources.delete(source);
+          resolve();
+        };
+      });
+      source.start(when);
+      current.button.textContent = '再生停止';
+      return ended;
+    }
+
+    // Stream bounded pieces of the canonical mono PCM16 WAV through Web Audio.
+    // Large originals start playing after the first request, while keeping
+    // the room bearer in the header for every request (including on Firefox).
+    async function playRecording(url, options, current) {
+      let position = 0, length, nextStart = 0;
+      const chunkBytes = 64 * 1024;
+      const scheduled = [];
+      do {
+        const headerBytes = position === 0 ? 44 : 0;
+        const until = position + chunkBytes + headerBytes - 1;
+        const response = await fetch(url,{...options,
+          headers:{...options.headers,Range:'bytes='+position+'-'+until}});
+        const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
+        if (response.status !== 206 || !range || Number(range[1]) !== position ||
+            (length !== undefined && length !== Number(range[3]))) throw new Error('Unexpected clip range');
+        length = Number(range[3]);
+        const bytes = new DataView(await response.arrayBuffer());
+        if (active !== current) return;
+        if (bytes.byteLength !== Number(range[2])-position+1 || bytes.byteLength <= headerBytes ||
+            (bytes.byteLength-headerBytes)%2) throw new Error('Incomplete recording');
+        const samples = (bytes.byteLength-headerBytes)/2;
+        const buffer = context.createBuffer(1,samples,16000);
+        const channel = buffer.getChannelData(0);
+        for (let i=0;i<samples;i++) channel[i] = bytes.getInt16(headerBytes+2*i,true)/32768;
+        const start = Math.max(context.currentTime,nextStart);
+        scheduled.push(startBuffer(current,buffer,start));
+        nextStart = start+samples/16000;
+        position += bytes.byteLength;
+        if (scheduled.length >= 3) await scheduled.shift();
+        if (active !== current) return;
+      } while (position < length);
+      await Promise.all(scheduled);
+    }
+
+    async function playClip(card, toggle = true, raw = false) {
+      const toggleOff = toggle && active?.card === card && active.raw === raw;
       stopAudio();
-      if (toggleOff || !card.box.audio) return;
+      if (toggleOff || !(raw ? card.box.rawAudio : card.box.audio)) return;
       const {id, version} = card.box;
-      const current = {card, controller:new AbortController()};
+      const button = raw ? card.rawPlay : card.play;
+      const current = {card, raw, button, label:button.textContent, sources:new Set(), controller:new AbortController()};
       active = current;
-      card.play.textContent = '読込中・停止';
-      card.play.setAttribute('aria-pressed','true');
+      button.textContent = '読込中・停止';
+      button.setAttribute('aria-pressed','true');
       card.feedback.textContent = '';
       try {
-        // Open the output within the user gesture, including in Firefox.
         await openOutput();
         if (active !== current) return;
         const room = encodeURIComponent(connection.roomId);
         const token = connection.token();
-        const response = await fetch(connection.url+'/ai/api/rooms/'+room+'/clips/'+id+'?version='+version, {
-          headers:token ? {Authorization:'Bearer '+token} : {},
-          cache:'no-store', signal:current.controller.signal,
-        });
-        if (!response.ok) throw new Error('clip unavailable');
-        const buffer = await context.decodeAudioData(await response.arrayBuffer());
-        if (active !== current) return;
-        const source = context.createBufferSource();
-        source.buffer = buffer;
-        source.connect(context.destination);
-        source.onended = () => { if (active === current) stopAudio(); };
-        source.start();
-        current.source = source;
-        card.play.textContent = '再生停止';
+        const options = {headers:token ? {Authorization:'Bearer '+token} : {},
+          cache:'no-store', signal:current.controller.signal};
+        const url = connection.url+'/ai/api/rooms/'+room+'/clips/'+id+'?version='+version+(raw?'&raw=1':'');
+        if (card.box.rawAudio) {
+          await playRecording(url,options,current);
+        } else {
+          const response = await fetch(url,options);
+          if (!response.ok) throw new Error('Clip unavailable');
+          const buffer = await context.decodeAudioData(await response.arrayBuffer());
+          if (active !== current) return;
+          await startBuffer(current,buffer,0);
+        }
+        if (active === current) stopAudio();
       } catch (_) {
         if (active !== current) return;
         stopAudio();
@@ -100,7 +149,13 @@ window.ReviewerBoxes = {
       play.textContent = '原音再生';
       play.title = '箱 '+id+'の原音を再生・停止';
       play.setAttribute('aria-pressed','false');
-      top.append(number,state,play);
+      const rawPlay = document.createElement('button');
+      rawPlay.type = 'button';
+      rawPlay.textContent = '原音を頭から';
+      rawPlay.title = '箱 '+id+'の無音を含む原音全体を再生・停止';
+      rawPlay.setAttribute('aria-pressed','false');
+      rawPlay.hidden = true;
+      top.append(number,state,play,rawPlay);
       const text = document.createElement('p');
       text.className = 'ai-review-text';
       const note = document.createElement('p');
@@ -109,12 +164,13 @@ window.ReviewerBoxes = {
       feedback.className = 'ai-review-note';
       feedback.setAttribute('role','status');
       row.append(top,text,note,feedback);
-      const card = {row,top,state,play,text,note,feedback};
+      const card = {row,top,state,play,rawPlay,text,note,feedback};
       // Keep F12 available when a reviewer clicks replay while editing.
-      play.addEventListener('mousedown',event => {
+      for (const button of [play,rawPlay]) button.addEventListener('mousedown',event => {
         if (event.button===0 && document.activeElement===editor) event.preventDefault();
       });
       play.addEventListener('click',() => playClip(card));
+      rawPlay.addEventListener('click',() => playClip(card,true,true));
       return card;
     }
 
@@ -130,19 +186,28 @@ window.ReviewerBoxes = {
           ? Array.from(list.children).find(row => Number(row.dataset.boxId) > box.id) : null;
         list.insertBefore(card.row,next||null);
       }
-      if (active?.card===card && (card.box.version!==box.version || !box.audio)) stopAudio();
+      if (active?.card===card && (card.box.version!==box.version || !(active.raw ? box.rawAudio : box.audio))) stopAudio();
       card.box = box;
       const released = box.delivered === true;
       const final = box.aiStatus === 'ready' || box.aiStatus === 'audio-only';
       let state = labels[box.aiStatus] || '校正待ち';
+      if (box.skipReason==='silence') state = '無音';
+      if (box.skipReason==='no-audio') state = '新しい音声なし';
+      if (box.skipReason==='too-long') state = '音声が長いため未校正';
       if (final) state += released ? (box.acquired ? '・取得済み' : '・取得可能') : '・先行する箱の処理待ち';
       card.state.textContent = state;
       card.text.textContent = released && box.aiStatus === 'ready' ? box.text || '' : '';
       const notes = [];
-      if (released && box.aiStatus === 'audio-only') notes.push('原音を聞いて、必要な字幕を編集欄に入力してください。');
+      if (box.skipReason==='silence') notes.push('無音を含む録音は「原音を頭から」で確認できます。');
+      if (box.skipReason==='no-audio') notes.push('この箱に新しく割り当てる録音はありません。デスクの原稿を確認してください。');
+      if (box.skipReason==='too-long') notes.push('Geminiに渡せる長さを超えています。音声を聞いて校閲してください。');
+      if (released && box.aiStatus === 'audio-only' && !box.skipReason) notes.push('原音を聞いて、必要な字幕を編集欄に入力してください。');
       if (box.approx && box.audio) notes.push('原音には前後の発話を含む場合があります。');
       card.note.textContent = notes.join(' ');
+      if (active?.button !== card.play) card.play.textContent = box.rawAudio ? '通常再生' : '原音再生';
       card.play.disabled = !released || !box.audio;
+      card.rawPlay.hidden = !box.rawAudio;
+      card.rawPlay.disabled = !released;
       empty.hidden = true;
       if (followTail) list.scrollTop = list.scrollHeight;
       if (!fromSnapshot && lastId && tailSpace) positionWorkingBox(false);
