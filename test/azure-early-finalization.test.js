@@ -3,8 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {create} = require('../public/azure-early-finalization');
 
-const longText = 'い'.repeat(30);
-const ended = 'あ'.repeat(13) + 'です';
+const longText = 'い'.repeat(25);
+const ended = 'あ'.repeat(8) + 'です';
 const rate = 16000;
 const frames = ms => Math.round(ms * rate / 1000);
 const partial = (text, endMs, startMs = 0) => ({
@@ -23,13 +23,13 @@ function session(outcomes = []) {
     }};
 }
 
-test('waits for 15 Unicode characters and a current ending, or 30 characters', () => {
+test('waits for 10 Unicode characters and a current ending, or 25 characters', () => {
   const a = session();
-  assert.equal(a.see('𠮷'.repeat(12) + ' 、「です。」', 1000), false);
-  assert.equal(a.see('𠮷'.repeat(13) + ' 、「です。」', 1000), true);
+  assert.equal(a.see('𠮷'.repeat(7) + ' 、「です。」', 1000), false);
+  assert.equal(a.see('𠮷'.repeat(8) + ' 、「です。」', 1000), true);
   const b = session();
-  assert.equal(b.see('あ'.repeat(15) + '。まだ続く', 1000), false);
-  assert.equal(b.see('あ'.repeat(29), 1100), false);
+  assert.equal(b.see('あ'.repeat(10) + '。まだ続く', 1000), false);
+  assert.equal(b.see('あ'.repeat(24), 1100), false);
   assert.equal(b.see(longText, 1200), true);
 });
 
