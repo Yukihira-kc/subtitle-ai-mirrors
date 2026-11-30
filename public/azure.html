@@ -1,5 +1,5 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>字幕連係｜音声付き分配卓</title>
-<link rel="stylesheet" href="/desk.css?v=confirmed-cut-1">
+<link rel="stylesheet" href="/desk.css?v=confirmed-cut-2">
 <link rel="stylesheet" href="/gemini-dictionary.css?v=1">
 <body>
 <header>
@@ -16,7 +16,6 @@
     <div class="control-row">
       <label>認識エンジン <select id="engine" autocomplete="off"><option value="vosk">Vosk（無料練習）</option><option value="F0" selected>Azure Speech（無料 F0）</option><option value="S0">Azure Speech（有料 S0）</option></select></label>
       <label id="audio-version-row" hidden title="録音前に選べます。録音後は停止し、未送信の原稿を送ってからページを再読み込みすると切り替えられます。">箱の音声 <select id="audio-version" autocomplete="off"><option value="continuous">原音を保持（新版）</option><option value="confirmed">原音を保持（確定待ち）</option><option value="legacy">従来版</option></select></label>
-      <label id="azure-pause-row" hidden title="Azureが認識結果を編集できる状態にするまでの設定です。停止中に変更できます。">認識の確定 <select id="azure-pause-tier" autocomplete="off"><option value="length" selected>10〜25字を目安</option><option value="300">300ミリ秒（短め）</option><option value="default">Azureの標準</option></select></label>
       <label id="region-row" hidden>リージョン <input id="region" placeholder="japaneast" autocomplete="off"></label>
       <label>Speech キー <input id="key" type="password" autocomplete="off"></label>
       <a id="speech-key-link" href="https://portal.azure.com/#view/Microsoft_Azure_ProjectOxford/CognitiveServicesHub/~/SpeechServices" target="_blank" rel="noopener noreferrer">Azure APIキーを確認</a>
@@ -69,7 +68,7 @@
 const $=id=>document.getElementById(id);
 const standardSpeechSdk=window.SpeechSDK;
 
-</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=continuity-1"></script><script src="/speech-usage.js"></script><script src="/azure-early-finalization.js?v=2"></script><script>
+</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=continuity-1"></script><script src="/speech-usage.js"></script><script src="/azure-early-finalization.js?v=3"></script><script>
 const editor=$('pool');
 let composing=false,confirmedValue='',marks=[],pending=[],editStart=0;
 let pendingCutSample=0;
@@ -148,10 +147,10 @@ let rate=16000,pcm=[],total=0;
 // These positions refer to the PCM captured by this page, independent of SDK utterances.
 let assignedSample=0, stoppedThrough=0;
 const captureRuns=[];
-let audioVersion='continuous', lockedContinuity=null;
+let audioVersion='confirmed', lockedContinuity=null;
 try{
  const saved=sessionStorage.getItem(SubtitleConnection.storageKey('azure-box-audio-version'));
- if(saved==='confirmed' || saved==='legacy')audioVersion=saved;
+ if(saved==='continuous' || saved==='legacy')audioVersion=saved;
 }catch{}
 function continuityEnabled(){
  return lockedContinuity ?? (deskMode==='complete-ai' && deskAudioContinuity && audioVersion!=='legacy');
@@ -164,9 +163,7 @@ function updateAudioVersion(){
  $('audio-version-row').hidden=!available;
  $('audio-version').value=audioVersion;
  $('audio-version').disabled=!available || !deskOnline || !!currentRun || lockedContinuity!==null;
- const pauseAvailable=available && confirmedOnly();
- $('azure-pause-row').hidden=!pauseAvailable;
- $('azure-pause-tier').disabled=!pauseAvailable || !deskOnline || !!currentRun;
+ $('unconfirmed-region').hidden=!confirmedOnly();
  $('audio-sharing').textContent=continuityEnabled()
    ?'録音中の原音をこのルームのサーバーに随時保存します。箱ごとの音声をGeminiと校閲で共有します。'
    :'送信した原稿と音声をこのルームで共有します。';
@@ -503,9 +500,7 @@ function setRecognitionSource(times,text,engine,partial,source={engine}){
  return source;
 }
 function showUnconfirmed(text){
- const region=$('unconfirmed-region');
  const draft=$('unconfirmed-text');
- region.hidden=!text;
  draft.textContent=text;
  if(text)draft.scrollTop=draft.scrollHeight;
 }
@@ -584,9 +579,8 @@ $('start').onclick=async()=>{
  if(tierKeyConflict(key)){
   status('F0とS0に同じキーが設定されています。Azureで選択したリソースのキーを確認してください。');return
  }
- const finalizationMode=confirmedOnly() ? $('azure-pause-tier').value : 'default';
  fields.region=region;fields.key=key;
- const run={start:total,key,engine:selectedTier,pushedSamples:0,useEarlyFinalization:finalizationMode==='length'};
+ const run={start:total,key,engine:selectedTier,pushedSamples:0,useEarlyFinalization:confirmedOnly()};
  currentRun=run;lockResource(true);updateAudioVersion();
  setDeskRecognitionBusy(true);status('マイクと Azure に接続中');
  try{
@@ -603,7 +597,6 @@ $('start').onclick=async()=>{
   const config=sdk.SpeechConfig.fromSubscription(key,region);
   config.speechRecognitionLanguage='ja-JP';config.outputFormat=sdk.OutputFormat.Detailed;
   config.requestWordLevelTimestamps();
-  if(finalizationMode==='300')config.setProperty(sdk.PropertyId.Speech_SegmentationSilenceTimeoutMs,'300');
   push=sdk.AudioInputStream.createPushStream(sdk.AudioStreamFormat.getWaveFormatPCM(rate,16,1));
   if(earlySdk && typeof push.commit==='function' && typeof AzureEarlyFinalization==='object'){
    config.setServiceProperty('setfeature','forcecommit',sdk.ServicePropertyChannel.UriQueryParameter);

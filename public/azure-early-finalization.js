@@ -10,7 +10,7 @@ const AzureEarlyFinalization = (() => {
     const text = result.text.trim().replace(trailingQuotes, '').trimEnd();
     const spoken = text.replace(/[\p{P}\s]/gu, '');
     const length = Array.from(spoken).length;
-    if (length < 10) return '';
+    if (length < 15) return '';
     if (length < 25 && !preferredEnding.test(text)) return '';
     return spoken;
   }

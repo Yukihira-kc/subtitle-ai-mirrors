@@ -165,7 +165,7 @@ details { position: relative; }
 }
 #unconfirmed-label, #unconfirmed-text { color: #902622; }
 #unconfirmed-text {
-  max-height: 3em;
+  block-size: 3em;
   overflow: auto;
   overflow-wrap: anywhere;
   white-space: pre-wrap;

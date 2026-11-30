@@ -31,7 +31,7 @@ function fixture(chunks, files) {
   return { requests, review: createGeminiReview('fixture-key', { client }) };
 }
 
-test('Gemini receives one streamed review with the exact system instruction, source text and original 16 kHz WAV', async () => {
+test('Gemini receives editorial instructions and source text with the original 16 kHz WAV', async () => {
   const { review, requests } = fixture([
     { text: 'ここは' }, {}, { text: '校正済み\n字幕です。', candidates: [{ finishReason: 'STOP' }] },
   ]);
@@ -48,7 +48,13 @@ test('Gemini receives one streamed review with the exact system instruction, sou
       { text: 'Azure音声認識文:\nここは\n認識文です。' },
     ],
   }]);
-  assert.equal(request.config.systemInstruction, 'あなたはリアルタイム字幕の高速校閲担当です。添付音声を直接聞き、提示されたAzure音声認識文の聞き違い・聞き落とし・誤変換だけを修正してください。聞き取れない箇所は推測せず［聞き取り不明］としてください。出力ルール: 修正後の字幕テキストのみをそのまま出力してください。前置き・見出し・解説・変更点の説明・Markdown装飾は一切出力禁止です。');
+  const instruction=request.config.systemInstruction;
+  assert.match(instruction,/添付音声を直接聞き/);
+  assert.match(instruction,/意味を持たないつなぎ言葉.*削って/);
+  assert.match(instruction,/「あの資料」の「あの」.*意味のある表現は残/);
+  assert.match(instruction,/明確に言い直したら.*訂正後の内容だけを残/);
+  assert.match(instruction,/聞き取れない箇所は推測せず［聞き取り不明］/);
+  assert.match(instruction,/修正後の字幕テキストのみ/);
   assert.equal(request.config.abortSignal, signal);
   assert.equal(request.config.responseMimeType, 'text/plain');
   assert.equal(request.config.maxOutputTokens, 2048);
