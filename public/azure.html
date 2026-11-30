@@ -1,5 +1,5 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>字幕連係｜音声付き分配卓</title>
-<link rel="stylesheet" href="/desk.css?v=complete-ai-release">
+<link rel="stylesheet" href="/desk.css?v=confirmed-cut-1">
 <link rel="stylesheet" href="/gemini-dictionary.css?v=1">
 <body>
 <header>
@@ -15,7 +15,7 @@
   <section class="recognition-settings" aria-label="音声認識の設定">
     <div class="control-row">
       <label>認識エンジン <select id="engine" autocomplete="off"><option value="vosk">Vosk（無料練習）</option><option value="F0" selected>Azure Speech（無料 F0）</option><option value="S0">Azure Speech（有料 S0）</option></select></label>
-      <label id="audio-version-row" hidden title="録音前に選べます。録音後は停止し、未送信の原稿を送ってからページを再読み込みすると切り替えられます。">箱の音声 <select id="audio-version" autocomplete="off"><option value="continuous">原音を保持（新版）</option><option value="legacy">従来版</option></select></label>
+      <label id="audio-version-row" hidden title="録音前に選べます。録音後は停止し、未送信の原稿を送ってからページを再読み込みすると切り替えられます。">箱の音声 <select id="audio-version" autocomplete="off"><option value="continuous">原音を保持（新版）</option><option value="confirmed">原音を保持（確定待ち）</option><option value="legacy">従来版</option></select></label>
       <label id="region-row" hidden>リージョン <input id="region" placeholder="japaneast" autocomplete="off"></label>
       <label>Speech キー <input id="key" type="password" autocomplete="off"></label>
       <a id="speech-key-link" href="https://portal.azure.com/#view/Microsoft_Azure_ProjectOxford/CognitiveServicesHub/~/SpeechServices" target="_blank" rel="noopener noreferrer">Azure APIキーを確認</a>
@@ -49,7 +49,11 @@
       <h2 id="draft-title">未分配テキスト</h2>
       <p id="edit-help" class="pane-help">Enterで区切り、F12で先頭行を送ります。赤線は全角30文字の目安です。</p>
       <textarea id="pool" aria-labelledby="draft-title" aria-describedby="edit-help" spellcheck="false"></textarea>
-      <div class="send-row"><button type="button" id="cut" class="primary">先頭行を送る（F12）</button><span id="delivery" role="status"></span></div>
+      <div id="unconfirmed-region" role="region" aria-labelledby="unconfirmed-label" hidden>
+        <p id="unconfirmed-label" class="pane-help">認識中・編集不可</p>
+        <p id="unconfirmed-text"></p>
+      </div>
+      <div class="send-row"><button type="button" id="cut" class="primary">先頭行を送る（F12）</button><span id="cut-timing" class="pane-help" role="status" hidden></span><span id="delivery" role="status"></span></div>
     </article>
     <section class="desk-pane" id="distributed" aria-labelledby="boxes-title">
       <h2 id="boxes-title">音声認識テキスト</h2>
@@ -66,6 +70,7 @@ const $=id=>document.getElementById(id);
 </script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=continuity-1"></script><script src="/speech-usage.js"></script><script>
 const editor=$('pool');
 let composing=false,confirmedValue='',marks=[],pending=[],editStart=0;
+let pendingCutSample=0;
 function appendPending(){
  if(composing||!pending.length)return;
  const text=pending.map(item=>item.text).join('');
@@ -73,7 +78,7 @@ function appendPending(){
  editor.setRangeText(text,editor.value.length,editor.value.length,'preserve');
  editor.setSelectionRange(start,stop,direction);
  for(const item of pending)for(let i=0;i<item.text.length;i++)marks.push(item.range);
- pending=[];confirmedValue=editor.value;draw()
+ pending=[];confirmedValue=editor.value;draw();updateCutTiming();
 }
 function syncEdit(){
  const old=confirmedValue,value=editor.value;
@@ -84,29 +89,58 @@ function syncEdit(){
  while(b>a&&c>a&&old[b-1]===value[c-1]){b--;c--}
  protect(marks.slice(0,b));
  const replaced=marks.slice(a,b).filter(Boolean);
- const range=replaced.length?replaced[0]===replaced.at(-1)?replaced[0]:{get begin(){return replaced[0].begin},get finish(){return replaced.at(-1).finish},approx:true}:null;
- if(comparisonLogAvailable && range && range!==replaced[0])range.recognitionSources=recognitionSources(replaced);
+ const first=replaced[0],last=replaced.at(-1);
+ let range=first || null;
+ if(first && (confirmedOnly() || first!==last)){
+  // An edited span keeps its source interval, but newly typed characters have no word timestamp.
+  range={get begin(){return first.begin},get finish(){return last.finish},approx:true};
+  if(comparisonLogAvailable)range.recognitionSources=recognitionSources(replaced);
+ }
  const insertion=Array.from({length:c-a},(_,i)=>value[a+i]==='\n'?null:range);
- marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw()
+ marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw();updateCutTiming();
 }
 editor.onbeforeinput=()=>{if(!composing)editStart=editor.selectionStart};
 editor.oninput=()=>{if(!composing){syncEdit();flushStoppedAudio()}};
 editor.addEventListener('compositionstart',()=>{editStart=editor.selectionStart;composing=true;draw()});
 editor.addEventListener('compositionend',()=>{composing=false;syncEdit();for(const args of deferred.splice(0))receive(...args);appendPending();flushStoppedAudio();draw()});
+function firstBoxLine(){
+ const match=/^(?:[^\S\n]*\n)*([^\n]*\S[^\n]*)(?:\n|$)/.exec(editor.value);
+ if(!match)return null;
+ const text=match[1],length=match[0].length,offset=match[0].indexOf(text);
+ const ranges=marks.slice(offset,offset+text.length).filter(Boolean);
+ const textEnd=text.trimEnd().length;
+ const spokenEnd=text.replace(/[\s。！？、,.!?]+$/u,'').length;
+ const lastChar=marks[offset+textEnd-1];
+ const lastWord=lastChar?.atWordEnd ? lastChar : spokenEnd>0 ? marks[offset+spokenEnd-1] : null;
+ const wordEnd=lastWord?.atWordEnd ? lastWord.finish : undefined;
+ return {text,length,ranges,wordEnd};
+}
+function updateCutTiming(){
+ const notice=$('cut-timing');
+ const line=confirmedOnly() ? firstBoxLine() : null;
+ notice.hidden=!line;
+ pendingCutSample=0;
+ if(!line){notice.textContent='';return}
+ const sample=Math.round(line.wordEnd*rate);
+ if(sample>total)pendingCutSample=sample;
+ const hasWordTime=sample>assignedSample && sample<=total;
+ const hasAudio=line.ranges.some(range=>Math.round(range.finish*rate)>assignedSample);
+ const message='先頭行の末尾：'+(hasWordTime ? '語の時刻あり' : hasAudio ? '時刻は推定' : '対応する音声なし');
+ if(notice.textContent!==message)notice.textContent=message;
+}
 $('cut').onclick=()=>{
  if(composing)return;
  syncEdit();
- const match=/^(?:[^\S\n]*\n)*([^\n]*\S[^\n]*)(?:\n|$)/.exec(editor.value);
- if(!match)return;
- const text=match[1],length=match[0].length,offset=match[0].indexOf(text);
- const ranges=marks.slice(offset,offset+text.length).filter(Boolean);
- const box={id:boxes.length+1,text,ranges,utterance,owner:null,sent:false};
+ const line=firstBoxLine();
+ if(!line)return;
+ const {text,length,ranges,wordEnd}=line;
+ const box={id:boxes.length+1,text,ranges,wordEnd,utterance,owner:null,sent:false};
  boxes.push(box);
  if(!boxAudio(box)){boxes.pop();return;}
  protect(ranges);
  const a=Math.max(0,editor.selectionStart-length),b=Math.max(0,editor.selectionEnd-length);
  editor.setRangeText('',0,length,'start');editor.setSelectionRange(a,b);
- marks.splice(0,length);confirmedValue=editor.value;flushStoppedAudio();draw();editor.focus()
+ marks.splice(0,length);confirmedValue=editor.value;flushStoppedAudio();draw();updateCutTiming();editor.focus()
 };
 let rate=16000,pcm=[],total=0;
 // These positions refer to the PCM captured by this page, independent of SDK utterances.
@@ -114,10 +148,14 @@ let assignedSample=0, stoppedThrough=0;
 const captureRuns=[];
 let audioVersion='continuous', lockedContinuity=null;
 try{
- if(sessionStorage.getItem(SubtitleConnection.storageKey('azure-box-audio-version'))==='legacy')audioVersion='legacy';
+ const saved=sessionStorage.getItem(SubtitleConnection.storageKey('azure-box-audio-version'));
+ if(saved==='confirmed' || saved==='legacy')audioVersion=saved;
 }catch{}
 function continuityEnabled(){
- return lockedContinuity ?? (deskMode==='complete-ai' && deskAudioContinuity && audioVersion==='continuous');
+ return lockedContinuity ?? (deskMode==='complete-ai' && deskAudioContinuity && audioVersion!=='legacy');
+}
+function confirmedOnly(){
+ return audioVersion==='confirmed' && continuityEnabled();
 }
 function updateAudioVersion(){
  const available=deskMode==='complete-ai' && deskAudioContinuity;
@@ -127,11 +165,12 @@ function updateAudioVersion(){
  $('audio-sharing').textContent=continuityEnabled()
    ?'録音中の原音をこのルームのサーバーに随時保存します。箱ごとの音声をGeminiと校閲で共有します。'
    :'送信した原稿と音声をこのルームで共有します。';
+ updateCutTiming();
 }
 $('audio-version').onchange=()=>{
  const picker=$('audio-version');
  if(!picker.disabled && !currentRun && lockedContinuity===null){
-  audioVersion=picker.value==='legacy'?'legacy':'continuous';
+  audioVersion=picker.value;
   try{sessionStorage.setItem(SubtitleConnection.storageKey('azure-box-audio-version'),audioVersion)}catch{}
  }
  updateAudioVersion();
@@ -156,6 +195,7 @@ function captureBlock(run,block){
   blockStarts.push(total);pcm.push(block);
  }
  total+=block.length;
+ if(pendingCutSample && total>=pendingCutSample)updateCutTiming();
 }
 function audibleRange(start,end){
  // An edit can join text across a stop and restart. Do not infer continuous
@@ -379,8 +419,10 @@ function boxAudio(box){
   // Text comparison logs still describe the selected recognition spans. A
   // separate immutable range holds all as-yet unassigned original samples.
   box.begin=valid[0]?.begin ?? assignedSample/rate;
-  box.finish=valid.at(-1)?.finish ?? box.begin;
-  box.approx=valid.some(r=>r.approx);
+  box.finish=box.wordEnd ?? valid.at(-1)?.finish ?? box.begin;
+  box.approx=confirmedOnly()
+   ? valid.length>0 && (!Number.isFinite(box.wordEnd) || Math.round(box.wordEnd*rate)>total)
+   : valid.some(r=>r.approx);
   return publishRange(box,valid.length?box.finish*rate:assignedSample);
  }
  const previousBegin=box.begin,previousFinish=box.finish,previousApprox=box.approx;
@@ -393,34 +435,24 @@ function boxAudio(box){
  box.audio=box.finish>box.begin?clip(box.begin,box.finish):null;
  return publishBox(box)
 }
-function receive(result,final,base=0,engine=selectedTier){
- if(composing){deferred.push([result,final,base,engine]);return}
- if(!result){
-  // A stopped run can end on an interim hypothesis. Keep its text and timing references.
-  if(hypothesis && editor.value && !editor.value.endsWith('\n'))pending.push({text:'\n',range:null});
-  azureSource=null;hypothesis='';refs=[];locked=0;utterance++;appendPending();draw();return
- }
- const text=result.text||'';
- if(!text&&!final)return;
+function recognizedTimes(result,text,base,confirmed=false){
  const start=base+ticks(result.offset),stop=base+ticks(Number(result.offset)+Number(result.duration));
- let prefix=0,suffix=0;
- while(prefix<Math.min(text.length,hypothesis.length)&&text[prefix]===hypothesis[prefix])prefix++;
- while(suffix<Math.min(text.length,hypothesis.length)-prefix&&text.at(-1-suffix)===hypothesis.at(-1-suffix))suffix++;
- const oldEnd=hypothesis.length-suffix,newEnd=text.length-suffix;
- function mapped(i){
-  if(i<=prefix)return i;
-  if(i>=oldEnd)return i+newEnd-oldEnd;
-  return prefix+Math.round((i-prefix)*(newEnd-prefix)/(oldEnd-prefix))
- }
  const times=Array.from({length:text.length},(_,i)=>({begin:start+(stop-start)*i/text.length,finish:start+(stop-start)*(i+1)/text.length,approx:true}));
  let words=[];
  try{words=JSON.parse(result.json).NBest?.[0]?.Words||[]}catch{}
- let cursor=0;
- for(const w of words){
-  const pos=text.indexOf(w.Word,cursor);if(pos<0||!w.Word.length)continue;
+ let cursor=0,previousWordEnd=start;
+ for(const w of Array.isArray(words)?words:[]){
+  if(typeof w?.Word!=='string' || !w.Word)continue;
+  const pos=text.indexOf(w.Word,cursor);if(pos<0)continue;
   const t=base+ticks(w.Offset),duration=ticks(w.Duration);
-  for(let n=0;n<w.Word.length;n++)times[pos+n]={begin:t+duration*n/w.Word.length,finish:t+duration*(n+1)/w.Word.length,anchor:true,approx:w.Word.length>1};
-  cursor=pos+w.Word.length
+  if(confirmed && (!Number.isFinite(t) || !Number.isFinite(duration) || duration<=0 ||
+     t<previousWordEnd-1/rate || t+duration>stop+1/rate))continue;
+  for(let n=0;n<w.Word.length;n++)times[pos+n]={
+   begin:t+duration*n/w.Word.length,finish:t+duration*(n+1)/w.Word.length,
+   anchor:true,approx:w.Word.length>1,...(confirmed && n===w.Word.length-1 && {atWordEnd:true})
+  };
+  cursor=pos+w.Word.length;
+  previousWordEnd=t+duration;
  }
  // Interpolate unmatched display characters only between adjacent word anchors.
  let edge=start,left=0;
@@ -430,13 +462,54 @@ function receive(result,final,base=0,engine=selectedTier){
   for(let j=left;j<i;j++){times[j].begin=edge+(right-edge)*(j-left)/(i-left);times[j].finish=edge+(right-edge)*(j+1-left)/(i-left)}
   if(i<times.length){edge=times[i].finish;left=i+1}
  }
- if(comparisonLogAvailable && times.length){
-  azureSource ||= {engine};
-  azureSource.text=text;
-  azureSource.partial=!final;
-  azureSource.spans=times.map(({begin,finish},i)=>({begin,finish,from:i,to:i+1}));
-  for(const range of times)range.recognitionSource=azureSource;
+ return times;
+}
+function setRecognitionSource(times,text,engine,partial,source={engine}){
+ if(!comparisonLogAvailable || !times.length)return null;
+ source.text=text;
+ source.partial=partial;
+ source.spans=times.map(({begin,finish},i)=>({begin,finish,from:i,to:i+1}));
+ for(const range of times)range.recognitionSource=source;
+ return source;
+}
+function showUnconfirmed(text){
+ const region=$('unconfirmed-region');
+ const draft=$('unconfirmed-text');
+ region.hidden=!text;
+ draft.textContent=text;
+ if(text)draft.scrollTop=draft.scrollHeight;
+}
+function receive(result,final,base=0,engine=selectedTier){
+ const text=result?.text || '';
+ if(confirmedOnly()){
+  showUnconfirmed(final ? '' : text);
+  if(final && text){
+   const times=recognizedTimes(result,text,base,true);
+   setRecognitionSource(times,text,engine,false);
+   for(let i=0;i<text.length;i++)pending.push({text:text[i],range:times[i]});
+   if(!text.endsWith('\n'))pending.push({text:'\n',range:null});
+   appendPending();
+  }
+  return;
  }
+ if(composing){deferred.push([result,final,base,engine]);return}
+ if(!result){
+  // A stopped run can end on an interim hypothesis. Keep its text and timing references.
+  if(hypothesis && editor.value && !editor.value.endsWith('\n'))pending.push({text:'\n',range:null});
+  azureSource=null;hypothesis='';refs=[];locked=0;utterance++;appendPending();draw();return
+ }
+ if(!text&&!final)return;
+ let prefix=0,suffix=0;
+ while(prefix<Math.min(text.length,hypothesis.length)&&text[prefix]===hypothesis[prefix])prefix++;
+ while(suffix<Math.min(text.length,hypothesis.length)-prefix&&text.at(-1-suffix)===hypothesis.at(-1-suffix))suffix++;
+ const oldEnd=hypothesis.length-suffix,newEnd=text.length-suffix;
+ function mapped(i){
+  if(i<=prefix)return i;
+  if(i>=oldEnd)return i+newEnd-oldEnd;
+  return prefix+Math.round((i-prefix)*(newEnd-prefix)/(oldEnd-prefix))
+ }
+ const times=recognizedTimes(result,text,base);
+ if(times.length)azureSource=setRecognitionSource(times,text,engine,!final,azureSource || {engine});
  const oldRefs=refs, keep=Math.max(prefix,locked);
  const cutIndex=mapped(keep);
  for(let i=0;i<oldRefs.length;i++){
@@ -506,6 +579,8 @@ $('start').onclick=async()=>{
      recordFinalRecognition(e.result.text,run.engine,id);
     }
     receive(e.result,true,run.start/rate,run.engine);
+   }else if(confirmedOnly()){
+    showUnconfirmed('');
    }
    $('partial').textContent='発話を待っています'
   };

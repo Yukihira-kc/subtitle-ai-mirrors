@@ -156,6 +156,21 @@ details { position: relative; }
   background-position: calc(var(--text-inset) + 30em) top;
   background-position: calc(var(--text-inset) + 30ic) top;
 }
+#unconfirmed-region {
+  flex: none;
+  min-width: 0;
+  border-left: 3px solid #aa302b;
+  padding: 3px 9px;
+  background: #fff5f4;
+}
+#unconfirmed-label, #unconfirmed-text { color: #902622; }
+#unconfirmed-text {
+  max-height: 3em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font: 18px/1.5 "ＭＳ ゴシック", "MS Gothic", monospace;
+}
 .pane-help, footer, #delivery { font-size: .87rem; color: #405b58; }
 .send-row { flex: none; }
 #boxes {

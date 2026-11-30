@@ -52,8 +52,11 @@ function desk(mode='complete-ai', capability=true) {
   const page=vm.runInContext(`({
     begin(){ currentRun={start:total,engine:'F0'};startCaptureRun(currentRun); },
     add(block){captureBlock(currentRun,block);},
-    result(text,start,end,final){
-      receive({text,offset:Math.round(start*1e7),duration:Math.round((end-start)*1e7),json:'{}'},
+    result(text,start,end,final,words=[]){
+      const Words=words.map(([Word,begin,finish])=>({
+        Word,Offset:Math.round(begin*1e7),Duration:Math.round((finish-begin)*1e7)
+      }));
+      receive({text,offset:Math.round(start*1e7),duration:Math.round((end-start)*1e7),json:JSON.stringify({NBest:[{Words}]})},
         final,currentRun.start/rate,'F0');
     }, stop, stopWithLateFinal(text){
       const base=currentRun.start/rate;
@@ -77,6 +80,64 @@ function desk(mode='complete-ai', capability=true) {
 function ranges(app) {
   return app.boxes.map(box=>[box.text,box.audioRange.start,box.audioRange.end]);
 }
+
+test('確定待ちでは未確定文を送らず、2つの確定結果をまたいで語尾の時刻で切れる',()=>{
+  const app=desk();
+  const selector=app.get('audio-version');
+  selector.value='confirmed';selector.onchange();
+  app.page.begin();app.page.add(new Int16Array(3*rate));
+  app.page.result('今日から3月30日',.1,1.2,false);
+  assert.equal(app.get('unconfirmed-text').textContent,'今日から3月30日');
+  assert.equal(app.editor.value,'');
+  app.send();
+  assert.equal(app.boxes.length,0);
+  const first='今日から3月31日です。';
+  app.page.result(first,.1,1.2,true);
+  app.page.result('明日は4月1',1.4,2.2,false);
+  assert.equal(app.editor.value,first+'\n');
+  const second='明日は4月1日です。';
+  app.page.result(second,1.4,2.8,true,[['明日',1.4,1.7],['は',1.7,1.8],['4月1日',1.8,2.5],['です',2.5,2.8]]);
+  assert.equal(app.get('unconfirmed-region').hidden,true);
+  const split=first.length+'明日は'.length;
+  app.edit(first.length,first.length+1,'');
+  app.edit(split,split,'\n');
+  assert.match(app.get('cut-timing').textContent,/語の時刻あり/);
+  app.send();app.send();
+  assert.deepEqual(ranges(app),[[first+'明日は',0,28800],['4月1日です。',28800,44800]]);
+  assert.deepEqual(app.boxes.map(b=>b.approx),[false,false]);
+});
+
+test('確定待ちの時刻表示は語の内部、文字の置換、手入力を区別する',()=>{
+  const app=desk();
+  const selector=app.get('audio-version');
+  selector.value='confirmed';selector.onchange();
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('開会します。',.2,1.4,true,[['開会',.2,.8],['します',.8,1.4]]);
+  app.edit(1,1,'\n');
+  assert.match(app.get('cut-timing').textContent,/時刻は推定/);
+  app.edit(1,2,'');
+  assert.match(app.get('cut-timing').textContent,/語の時刻あり/);
+  app.edit(4,5,'すよ');
+  assert.match(app.get('cut-timing').textContent,/時刻は推定/);
+  app.send();
+  app.edit(0,0,'手入力');
+  assert.match(app.get('cut-timing').textContent,/対応する音声なし/);
+  app.send();
+  assert.deepEqual(ranges(app),[['開会しますよ。',0,22400],['手入力',22400,22400]]);
+});
+
+test('確定した語尾まで録音が届くと時刻表示も更新する',()=>{
+  const app=desk();
+  const selector=app.get('audio-version');
+  selector.value='confirmed';selector.onchange();
+  app.page.begin();app.page.add(new Int16Array(rate/2));
+  app.page.result('開会',.1,.9,true,[['開会',.1,.9]]);
+  assert.match(app.get('cut-timing').textContent,/時刻は推定/);
+  app.page.add(new Int16Array(rate/2));
+  assert.match(app.get('cut-timing').textContent,/語の時刻あり/);
+  app.send();
+  assert.deepEqual(ranges(app),[['開会',0,14400]]);
+});
 
 test('Azure 完全AIは時刻の再計算・別発話をまたいでも原音先頭から録音末尾まで割り当てる',async()=>{
   const app=desk();
