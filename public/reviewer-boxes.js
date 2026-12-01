@@ -51,6 +51,7 @@ window.ReviewerBoxes = {
     function startBuffer(current, buffer, when) {
       const source = context.createBufferSource();
       source.buffer = buffer;
+      source.playbackRate.value = current.speed;
       source.connect(context.destination);
       current.sources.add(source);
       const ended = new Promise(resolve => {
@@ -75,7 +76,10 @@ window.ReviewerBoxes = {
       do {
         const headerBytes = position === 0 ? 44 : 0;
         const until = position + chunkBytes + headerBytes - 1;
-        const response = await fetch(url,{...options,
+        // The recording may keep growing during replay. Pin the original WAV length
+        // so every HTTP byte range belongs to the same playback window.
+        const chunkUrl = current.withContext && length !== undefined ? url+'&length='+length : url;
+        const response = await fetch(chunkUrl,{...options,
           headers:{...options.headers,Range:'bytes='+position+'-'+until}});
         const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
         if (response.status !== 206 || !range || Number(range[1]) !== position ||
@@ -91,7 +95,7 @@ window.ReviewerBoxes = {
         for (let i=0;i<samples;i++) channel[i] = bytes.getInt16(headerBytes+2*i,true)/32768;
         const start = Math.max(context.currentTime,nextStart);
         scheduled.push(startBuffer(current,buffer,start));
-        nextStart = start+samples/16000;
+        nextStart = start+buffer.duration/current.speed;
         position += bytes.byteLength;
         if (scheduled.length >= 3) await scheduled.shift();
         if (active !== current) return;
@@ -99,13 +103,15 @@ window.ReviewerBoxes = {
       await Promise.all(scheduled);
     }
 
-    async function playClip(card, toggle = true, raw = false) {
+    async function playClip(card,{toggle=true,raw=false,speed=1,withContext=false}={}) {
       const toggleOff = toggle && active?.card === card && active.raw === raw;
       stopAudio();
       if (toggleOff || !(raw ? card.box.rawAudio : card.box.audio)) return;
       const {id, version} = card.box;
       const button = raw ? card.rawPlay : card.play;
-      const current = {card, raw, button, label:button.textContent, sources:new Set(), controller:new AbortController()};
+      const contextual = withContext && !raw && card.box.rawAudio;
+      const current = {card,raw,speed,withContext:contextual,button,label:button.textContent,
+        sources:new Set(),controller:new AbortController()};
       active = current;
       button.textContent = '読込中・停止';
       button.setAttribute('aria-pressed','true');
@@ -117,7 +123,8 @@ window.ReviewerBoxes = {
         const token = connection.token();
         const options = {headers:token ? {Authorization:'Bearer '+token} : {},
           cache:'no-store', signal:current.controller.signal};
-        const url = connection.url+'/ai/api/rooms/'+room+'/clips/'+id+'?version='+version+(raw?'&raw=1':'');
+        const view = raw ? '&raw=1' : contextual ? '&context=1' : '';
+        const url = connection.url+'/ai/api/rooms/'+room+'/clips/'+id+'?version='+version+view;
         if (card.box.rawAudio) {
           await playRecording(url,options,current);
         } else {
@@ -170,7 +177,7 @@ window.ReviewerBoxes = {
         if (event.button===0 && document.activeElement===editor) event.preventDefault();
       });
       play.addEventListener('click',() => playClip(card));
-      rawPlay.addEventListener('click',() => playClip(card,true,true));
+      rawPlay.addEventListener('click',() => playClip(card,{raw:true}));
       return card;
     }
 
@@ -222,7 +229,9 @@ window.ReviewerBoxes = {
     function refreshControls() {
       if (!enabled) return;
       takeButton.disabled = !!taking || !actions.available() || !nextBox();
-      replayButton.disabled = !actions.available() || !cards.get(lastId)?.box.audio;
+      const box = cards.get(lastId)?.box;
+      replayButton.disabled = !actions.available() || !box?.audio;
+      replayButton.title = box?.rawAudio ? '直近の箱を前後0.5秒の範囲も含めて等倍で再生' : '直近の箱を等倍で再生';
     }
 
     function positionWorkingBox(align) {
@@ -282,7 +291,7 @@ window.ReviewerBoxes = {
     }
 
     function replay() {
-      if (enabled && !replayButton.disabled) playClip(cards.get(lastId),false);
+      if (enabled && !replayButton.disabled) playClip(cards.get(lastId),{toggle:false,withContext:true});
     }
 
     function takeNext() {
@@ -324,7 +333,7 @@ window.ReviewerBoxes = {
             selection.removeAllRanges();
             selection.addRange(range);
           }
-          if (request.autoplay && result.box.audio) playClip(cards.get(lastId));
+          if (request.autoplay && result.box.audio) playClip(cards.get(lastId),{speed:1.5});
         } else acquired.textContent = result?.error || '取得できませんでした。';
         refreshControls();
       }
@@ -351,7 +360,7 @@ window.ReviewerBoxes = {
       empty.hidden = !enabled;
       editor.dataset.placeholder = enabled ? 'F1で取得した校正文が末尾に追加されます' : standardPlaceholder;
       help.textContent = enabled
-        ? 'F1で次の箱を取得し、F2で取得した箱の原音を再生します。' : standardHelp;
+        ? 'F1で次の箱を取得し、F2で等倍で聞き直します。' : standardHelp;
       title.closest('section').hidden = false;
       if (enabled) {
         for (const box of boxes) update(box,true);

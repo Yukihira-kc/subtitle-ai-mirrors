@@ -116,7 +116,21 @@ module.exports = function installRooms(app, io, createRuntime) {
   app.get('/ai/api/rooms/:id/clips/:clip', (req,res)=>{
     const room=rooms.get(req.params.id);
     if(!room || (room.id!=='practice' && !authorized(room,bearer(req))))return res.sendStatus(403);
-    const clip=room.runtime.openClip(Number(req.params.clip),Number(req.query.version),req.query.raw==='1');
+    const raw = req.query.raw === '1';
+    const context = !raw && req.query.context === '1';
+    let length;
+    if (context && req.query.length !== undefined) {
+      if (typeof req.query.length !== 'string' || !/^[1-9]\d*$/.test(req.query.length)) return res.sendStatus(400);
+      length = Number(req.query.length);
+      if (!Number.isSafeInteger(length)) return res.sendStatus(400);
+    }
+    let clip;
+    try {
+      clip=room.runtime.openClip(Number(req.params.clip),Number(req.query.version),raw,context,length);
+    } catch (error) {
+      if (error instanceof RangeError) return res.sendStatus(400);
+      throw error;
+    }
     if(!clip)return res.sendStatus(404);
     let first=0, last=clip.length-1;
     res.set('Accept-Ranges','bytes');

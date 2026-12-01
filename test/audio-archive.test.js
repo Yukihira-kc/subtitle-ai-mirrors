@@ -149,3 +149,53 @@ test('an inline upload must be authorized, bounded and attached to a matching bo
   await other('joinDesk',{});
   assert.deepEqual((await other('deskPcmState',{})).sessions,[{session:'a',end:1,assigned:0}]);
 });
+
+test('context replay includes up to half a second on each side, freezes byte ranges, and never changes the AI WAV',async t=>{
+  const {boxes,connect}=fixture(t), desk=connect('d');
+  await desk('joinDesk',{});
+  const pcm=Buffer.alloc(40_000*2);
+  for(let i=0;i<40_000;i++) pcm.writeInt16LE(i%30_001,2*i);
+  const upload=(start,end)=>desk('deskPcm',{session:'a',start,pcm:pcm.subarray(2*start,2*end)});
+  assert.equal((await upload(0,25_000)).ok,true);
+  // An entirely different recording cannot provide the still-missing tail.
+  assert.equal((await desk('deskPcm',{session:'b',start:0,pcm:Buffer.alloc(90_000,255)})).ok,true);
+  assert.equal((await desk('publishBox',box('first',0,8_000,2_000))).ok,true);
+  assert.equal((await desk('publishBox',box('second',8_000,24_000,20_000))).ok,true);
+
+  const head=await buffer(boxes.openClip(1,1,false,true).stream());
+  assert.deepEqual(head.subarray(44),pcm.subarray(0,2*16_000));
+  const partial=boxes.openClip(2,1,false,true);
+  const initiallyAvailable=await buffer(partial.stream());
+  assert.deepEqual(initiallyAvailable.subarray(44),pcm.subarray(2*12_000,2*25_000));
+  const part1=await buffer(partial.stream(0,560));
+  assert.equal((await upload(25_000,40_000)).ok,true);
+  const pinned=boxes.openClip(2,1,false,true,partial.length);
+  const part2=await buffer(pinned.stream(561,pinned.length-1));
+  assert.deepEqual(Buffer.concat([part1,part2]),initiallyAvailable);
+  assert.deepEqual(await buffer(pinned.stream()),initiallyAvailable);
+  assert.equal(initiallyAvailable.readUInt32LE(40),partial.length-44);
+
+  const expanded=boxes.openClip(2,1,false,true);
+  assert.deepEqual((await buffer(expanded.stream())).subarray(44),pcm.subarray(2*12_000,2*32_000));
+  assert.deepEqual((await buffer(boxes.openClip(2,1,true,true,partial.length).stream())).subarray(44),
+    pcm.subarray(2*8_000,2*24_000));
+  const normal=await buffer(boxes.openClip(2,1).stream());
+  assert.deepEqual(normal.subarray(44),pcm.subarray(2*20_000,2*24_000));
+  assert.deepEqual(await boxes.readAiClip(2,1),normal);
+  for(const invalid of [123,partial.length-1,expanded.length+2,Infinity]) {
+    assert.throws(()=>boxes.openClip(2,1,false,true,invalid),RangeError);
+  }
+});
+
+test('no-context legacy WAVs and unplayable text-only or silent boxes keep their existing replay behavior',async t=>{
+  const {boxes,connect}=fixture(t), desk=connect('d');
+  await desk('joinDesk',{});
+  const clip=Buffer.alloc(82,48);
+  assert.equal((await desk('publishBox',{key:'old',text:'旧原稿',version:1,clip,forReview:true})).ok,true);
+  assert.deepEqual(await buffer(boxes.openClip(1,1,false,true,clip.length).stream()),clip);
+  assert.equal((await desk('publishBox',box('text',0,0))).ok,true);
+  assert.equal((await desk('deskPcm',{session:'a',start:0,pcm:Buffer.alloc(32000)})).ok,true);
+  assert.equal((await desk('publishBox',box('quiet',0,16000,0,'',{silenceOnly:true}))).ok,true);
+  assert.equal(boxes.openClip(2,1,false,true),null);
+  assert.equal(boxes.openClip(3,1,false,true),null);
+});

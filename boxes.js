@@ -120,9 +120,12 @@ module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDe
       const wav = recordings.wave(box.audioRange);
       return wav && wav.length <= maxClipBytes ? wav.buffer() : null;
     },
-    openClip(id, version, raw=false) {
+    openClip(id, version, raw=false, context=false, length) {
       const box = findVersion(id,version);
-      if (box?.audioRange) return recordings.wave(box.audioRange,raw);
+      if (box?.audioRange) {
+        if (context && !raw) return recordings.contextWave(box.audioRange,length);
+        return recordings.wave(box.audioRange,raw);
+      }
       const clip = box?.clip;
       return clip ? {length:clip.length, stream:(first=0,last=clip.length-1)=>
         Readable.from([clip.subarray(first,last+1)])} : null;

@@ -181,6 +181,20 @@ function createRawAudioStore() {
       await busy;
       return Array.from(recordings, ([session, {end, assigned}]) => ({session,end,assigned}));
     },
+    contextWave(range, length) {
+      const recording = recordings.get(range.session);
+      if (!recording || range.end <= range.playStart) return null;
+      const start = Math.max(0, range.playStart - rate/2);
+      let end = Math.min(recording.end, range.end + rate/2);
+      if (length !== undefined) {
+        // The first HTTP range snapshots the available trailing context. Keep
+        // its RIFF header and sample range stable as the live recording grows.
+        if (!Number.isSafeInteger(length) || length % 2 || length < 44 + (range.end - start)*2 ||
+            length > 44 + (end - start)*2) throw new RangeError('Invalid contextual WAV length');
+        end = start + (length - 44)/2;
+      }
+      return waveDescriptor(recording.handle, start, end);
+    },
     wave(range, raw = false) {
       const recording = recordings.get(range.session);
       return recording ? waveDescriptor(recording.handle, raw ? range.start : range.playStart, range.end) : null;
