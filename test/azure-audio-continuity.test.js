@@ -20,7 +20,7 @@ class Field extends EventTarget {
   focus() {}
   click() { this.onclick(); }
 }
-function desk(mode='complete-ai', capability=true) {
+function desk(mode='complete-ai', capability=true, savedVersion) {
   const fields=new Map(), boxes=[], captures=[];
   const get=id=>{
     if(!fields.has(id))fields.set(id,new Field());
@@ -29,10 +29,18 @@ function desk(mode='complete-ai', capability=true) {
   const doc=new EventTarget();
   doc.getElementById=get;
   const deskSocket={};
+  const storage=new Map();
+  if(savedVersion)storage.set('test/azure-box-audio-version',savedVersion);
   const sandbox=vm.createContext({
     document:doc, location:{hash:''}, Blob, boxes, role:'デスク', deskMode:mode, recordingKey:'desk-page',
     deskAudioContinuity:capability, deskOnline:true, deskSocket, comparisonLogAvailable:false, console, roomReady:Promise.resolve(),
     setTimeout, clearTimeout,
+    SubtitleConnection:{storageKey:key=>'test/'+key},
+    sessionStorage:{
+      getItem:key=>storage.get(key)??null,
+      setItem:(key,value)=>storage.set(key,value),
+      removeItem:key=>storage.delete(key),
+    },
     draw(){}, watchDesk(){}, addEventListener(){}, setDeskRecognitionBusy(){},
     publishBox(box){ box.forReview=mode==='complete-ai'; return !!(box.audioRange||box.audio); },
     deskAudioUpload:{append(session,start,pcm){ captures.push({session,start,pcm}); }},
@@ -73,76 +81,168 @@ function desk(mode='complete-ai', capability=true) {
     doc.dispatchEvent(event);assert.ok(event.defaultPrevented);
   }
   function edit(start,end,text){
-    editor.setSelectionRange(start,end);editor.onbeforeinput();editor.setRangeText(text,start,end);editor.oninput();
+    editor.setSelectionRange(start,end);editor.onbeforeinput();
+    editor.setRangeText(text,start,end);editor.setSelectionRange(start+text.length,start+text.length);
+    editor.oninput();
   }
   return {page,editor,boxes,captures,send,edit,get};
 }
 function ranges(app) {
   return app.boxes.map(box=>[box.text,box.audioRange.start,box.audioRange.end]);
 }
-function chooseAudioVersion(app,version) {
-  const selector=app.get('audio-version');
-  selector.value=version;selector.onchange();
-}
 
-test('確定待ちでは未確定文を送らず、2つの確定結果をまたいで語尾の時刻で切れる',()=>{
+test('途中結果をその場で直して改行・F12でき、後から届いた確定結果は未送信の続きを更新する',()=>{
   const app=desk();
   app.page.begin();app.page.add(new Int16Array(3*rate));
-  assert.equal(app.get('audio-version').value,'confirmed');
-  assert.equal(app.get('unconfirmed-region').hidden,false);
-  app.page.result('今日から3月30日',.1,1.2,false);
-  assert.equal(app.get('unconfirmed-text').textContent,'今日から3月30日');
-  assert.equal(app.editor.value,'');
+  assert.equal(app.get('audio-version').value,'continuous');
+  app.page.result('本日は開会を宣言',.1,1.2,false);
+  assert.equal(app.editor.value,'本日は開会を宣言');
+  app.edit(0,2,'本会議');
+  app.edit(4,4,'\n');
+  app.page.result('本日は開会を宣言します',.1,1.8,false);
+  assert.equal(app.editor.value,'本会議は\n開会を宣言します');
   app.send();
-  assert.equal(app.boxes.length,0);
-  const first='今日から3月31日です。';
-  app.page.result(first,.1,1.2,true);
-  app.page.result('明日は4月1',1.4,2.2,false);
-  assert.equal(app.editor.value,first+'\n');
-  const second='明日は4月1日です。';
-  app.page.result(second,1.4,2.8,true,[['明日',1.4,1.7],['は',1.7,1.8],['4月1日',1.8,2.5],['です',2.5,2.8]]);
-  assert.equal(app.get('unconfirmed-region').hidden,false);
-  assert.equal(app.get('unconfirmed-text').textContent,'');
-  const split=first.length+'明日は'.length;
-  app.edit(first.length,first.length+1,'');
-  app.edit(split,split,'\n');
-  assert.match(app.get('cut-timing').textContent,/語の時刻あり/);
-  app.send();app.send();
-  assert.deepEqual(ranges(app),[[first+'明日は',0,28800],['4月1日です。',28800,44800]]);
-  assert.deepEqual(app.boxes.map(b=>b.approx),[false,false]);
+  assert.deepEqual(app.boxes.map(box=>box.text),['本会議は']);
+  const sentEnd=app.boxes[0].audioRange.end;
+  assert.ok(sentEnd>0 && sentEnd<.9*rate);
+  assert.equal(app.editor.value,'開会を宣言します');
+  app.page.result('本日は開会を宣言いたします。',.1,2.1,true);
+  assert.equal(app.editor.value,'開会を宣言いたします。\n');
+  assert.equal(app.boxes[0].audioRange.end,sentEnd);
+  app.page.result('続いて議事',2.1,2.5,false);
+  assert.equal(app.editor.value,'開会を宣言いたします。\n続いて議事');
+  app.send();
+  assert.deepEqual(ranges(app).slice(1),[['開会を宣言いたします。',sentEnd,33600]]);
+  assert.equal(app.editor.value,'続いて議事');
+  app.page.result('続いて議事に入ります。',2.1,3,true);app.send();
+  assert.deepEqual(ranges(app).at(-1),['続いて議事に入ります。',33600,48000]);
+  assert.equal(app.editor.value,'');
 });
 
-test('確定待ちの時刻表示は語の内部、文字の置換、手入力を区別する',()=>{
+test('確定後もデスクが語の途中で改行し、決めた箱を一つずつ取得順に送れる',()=>{
   const app=desk();
   app.page.begin();app.page.add(new Int16Array(2*rate));
   app.page.result('開会します。',.2,1.4,true,[['開会',.2,.8],['します',.8,1.4]]);
   app.edit(1,1,'\n');
-  assert.match(app.get('cut-timing').textContent,/時刻は推定/);
-  app.edit(1,2,'');
-  assert.match(app.get('cut-timing').textContent,/語の時刻あり/);
-  app.edit(4,5,'すよ');
-  assert.match(app.get('cut-timing').textContent,/時刻は推定/);
-  app.send();
-  app.edit(0,0,'手入力');
-  assert.match(app.get('cut-timing').textContent,/対応する音声なし/);
-  app.send();
-  assert.deepEqual(ranges(app),[['開会しますよ。',0,22400],['手入力',22400,22400]]);
+  app.send();app.send();
+  assert.deepEqual(ranges(app),[['開',0,8000],['会します。',8000,22400]]);
+  app.edit(0,0,'手入力');app.send();
+  assert.deepEqual(ranges(app).at(-1),['手入力',22400,22400]);
 });
 
-test('確定した語尾まで録音が届くと時刻表示も更新する',()=>{
+test('確定語の後の句点でF12を押しても語の終了時刻を維持し、残りの原音は次の箱に入る',()=>{
   const app=desk();
-  app.page.begin();app.page.add(new Int16Array(rate/2));
-  app.page.result('開会',.1,.9,true,[['開会',.1,.9]]);
-  assert.match(app.get('cut-timing').textContent,/時刻は推定/);
-  app.page.add(new Int16Array(rate/2));
-  assert.match(app.get('cut-timing').textContent,/語の時刻あり/);
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('晴れ',.4,1,false);
+  app.page.result('晴れ。',.4,1.35,true,[['晴れ',.4,1.1]]);
   app.send();
-  assert.deepEqual(ranges(app),[['開会',0,14400]]);
+  assert.deepEqual(ranges(app),[['晴れ。',0,17600]]);
+  app.page.result('次。',1.42,2,true,[['次',1.42,2]]);
+  app.send();
+  assert.deepEqual(ranges(app),[['晴れ。',0,17600],['次。',17600,32000]]);
+});
+
+test('最終語をデスクが書き換えた箱には元の語末の時刻を強制しない',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('晴れ',.4,1,false);
+  app.page.result('晴れ。',.4,1.35,true,[['晴れ',.4,1.1]]);
+  app.edit(1,2,'天');
+  app.send();
+  assert.deepEqual(ranges(app),[['晴天。',0,21600]]);
+});
+
+test('F12で途中原稿を全文送信しても、確定時に句点だけが新しい箱に残らない',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('開会します',0,.8,false);app.send();
+  app.page.result('開会します。',0,1,true);
+  assert.equal(app.editor.value,'');
+  app.send();assert.equal(app.boxes.length,1);
+  app.page.result('次の議案',1,1.4,false);
+  assert.equal(app.editor.value,'次の議案');
+  app.send();
+  assert.deepEqual(ranges(app),[['開会します',0,12800],['次の議案',12800,22400]]);
+});
+
+const weatherWords=[['今日',0,.4],['は',.4,.6],['晴れ',.6,1.05],['です',1.05,1.5]];
+
+test('「きょう」を確定前に送った後「今日は晴れです。」に変わっても、未送信の続きが消えない',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('きょう',0,.4,false);app.send();
+  assert.deepEqual(ranges(app),[['きょう',0,6400]]);
+  app.page.result('今日は晴れです。',0,1.5,true,weatherWords);
+  assert.equal(app.editor.value,'は晴れです。\n');
+  app.send();
+  assert.deepEqual(ranges(app),[['きょう',0,6400],['は晴れです。',6400,24000]]);
+});
+
+test('送信済み「きょう」が複数回書き換わっても、最後の語時刻で残りを確定する',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('きょう',0,.45,false);app.send();
+  const originalRange=['きょう',0,7200];
+  assert.deepEqual(ranges(app),[originalRange]);
+  app.page.result('今日は晴れ',0,1.02,false,[['今日は晴れ',0,1.02]]);
+  assert.deepEqual(ranges(app),[originalRange]);
+  app.page.result('今日は晴れです。',0,1.8,true,[['今日',0,.45],['は',.45,.63],['晴れ',.63,1.15],['です',1.15,1.8]]);
+  assert.equal(app.editor.value,'は晴れです。\n');
+  app.send();
+  assert.deepEqual(ranges(app),[originalRange,['は晴れです。',7200,28800]]);
+});
+
+test('「きょう」をIMEで「今日」に変換中に届いた確定結果は、変換終了後に残りの原稿を補う',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('きょう',0,.4,false);
+  app.editor.setSelectionRange(0,3);
+  app.editor.dispatchEvent(new Event('compositionstart'));
+  app.edit(0,3,'今日');
+  app.page.result('今日は晴れです。',0,1.5,true,weatherWords);
+  assert.equal(app.editor.value,'今日');
+  assert.equal(app.boxes.length,0);
+  app.editor.dispatchEvent(new Event('compositionend'));
+  assert.equal(app.editor.value,'今日は晴れです。\n');
+  app.send();
+  assert.deepEqual(ranges(app),[['今日は晴れです。',0,24000]]);
+});
+
+test('語時刻がないケースでも「きょう」を送信した後の確定で未送信の続きを受け取る',()=>{
+  for(const [final,remainder] of [['きょうははれです。','ははれです。'],['今日は晴れです。','は晴れです。']]){
+    const app=desk();
+    app.page.begin();app.page.add(new Int16Array(2*rate));
+    app.page.result('きょう',0,.4,false);app.send();
+    app.page.result(final,0,1.5,true);
+    assert.equal(app.editor.value,remainder+'\n');
+    app.send();
+    assert.deepEqual(ranges(app),[['きょう',0,6400],[remainder,6400,24000]]);
+  }
+});
+
+test('確定結果が空の発話では途中原稿を残し、続く発話を別の行で取り込む',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('聞こえました',0,.75,false);
+  app.page.result('',0,.9,true);
+  app.page.result('次の発言',1,1.7,false);
+  assert.equal(app.editor.value,'聞こえました\n次の発言');
+  app.send();app.send();
+  assert.deepEqual(ranges(app),[['聞こえました',0,12000],['次の発言',12000,27200]]);
+});
+
+test('保存されていた確定待ち設定は即時編集できる新版で開き、明示した従来版は維持する',async()=>{
+  const migrated=desk('complete-ai',true,'confirmed'), legacy=desk('complete-ai',true,'legacy');
+  await Promise.resolve();
+  assert.equal(migrated.get('audio-version').value,'continuous');
+  assert.equal(legacy.get('audio-version').value,'legacy');
+  migrated.page.begin();migrated.page.add(new Int16Array(rate));
+  migrated.page.result('すぐに送信',0,.5,false);migrated.send();
+  assert.deepEqual(ranges(migrated),[['すぐに送信',0,8000]]);
 });
 
 test('Azure 完全AIは時刻の再計算・別発話をまたいでも原音先頭から録音末尾まで割り当てる',async()=>{
   const app=desk();
-  chooseAudioVersion(app,'continuous');
   app.page.begin();
   const first=Int16Array.from({length:rate},(_,i)=>i);
   const second=Int16Array.from({length:rate},(_,i)=>32767-i);
@@ -173,7 +273,6 @@ test('時刻が前の箱より手前の場合も原稿は残り、前箱の音�
 
 test('停止・IME編集中は未送信の原稿を先に送ってから未割当の原音を補完する',async()=>{
   const app=desk();
-  chooseAudioVersion(app,'continuous');
   app.page.begin();app.page.add(new Int16Array(rate));
   app.page.result('未送信の発言',.1,.7,false);
   app.editor.dispatchEvent(new Event('compositionstart'));
@@ -220,7 +319,7 @@ test('新版対応ルームでも録音前に従来版を選べ、開始後の�
   await Promise.resolve();
   assert.equal(app.get('audio-version-row').hidden,false);
   const select=app.get('audio-version');
-  assert.equal(select.value,'confirmed');assert.equal(select.disabled,false);
+  assert.equal(select.value,'continuous');assert.equal(select.disabled,false);
   select.value='legacy';select.onchange();
   app.page.begin();app.page.add(new Int16Array(rate));
   assert.equal(select.disabled,true);
