@@ -165,70 +165,145 @@ test('F12で途中原稿を全文送信しても、確定時に句点だけが�
   assert.deepEqual(ranges(app),[['開会します',0,12800],['次の議案',12800,22400]]);
 });
 
-const weatherWords=[['今日',0,.4],['は',.4,.6],['晴れ',.6,1.05],['です',1.05,1.5]];
-
-test('「きょう」を確定前に送った後「今日は晴れです。」に変わっても、未送信の続きが消えない',()=>{
+test('F12で送った「ほんじつは」はAzureが漢字に直しても戻らず、続く「開会します」だけが残る',()=>{
   const app=desk();
   app.page.begin();app.page.add(new Int16Array(2*rate));
-  app.page.result('きょう',0,.4,false);app.send();
-  assert.deepEqual(ranges(app),[['きょう',0,6400]]);
-  app.page.result('今日は晴れです。',0,1.5,true,weatherWords);
-  assert.equal(app.editor.value,'は晴れです。\n');
+  app.page.result('ほんじつは',0,.6,false);
   app.send();
-  assert.deepEqual(ranges(app),[['きょう',0,6400],['は晴れです。',6400,24000]]);
+  const first=['ほんじつは',0,9600];
+  assert.deepEqual(ranges(app),[first]);
+  app.page.result('本日は',0,.85,false);
+  assert.equal(app.editor.value,'');
+  app.page.result('本日は開会します',0,1.5,false);
+  assert.equal(app.editor.value,'開会します');
+  app.page.result('本日は開会します。',0,2,true,[
+    ['本日',0,.52],['は',.52,.65],['開会',.70,1.26],['します',1.26,1.81],
+  ]);
+  assert.equal(app.editor.value,'開会します。\n');
+  app.send();
+  assert.deepEqual(ranges(app),[first,['開会します。',9600,28960]]);
 });
 
-test('送信済み「きょう」が複数回書き換わっても、最後の語時刻で残りを確定する',()=>{
+test('途中で改行して先頭を送った後、その部分の表記が変わっても、手元の「します」は一度だけ残る',()=>{
   const app=desk();
   app.page.begin();app.page.add(new Int16Array(2*rate));
-  app.page.result('きょう',0,.45,false);app.send();
-  const originalRange=['きょう',0,7200];
-  assert.deepEqual(ranges(app),[originalRange]);
-  app.page.result('今日は晴れ',0,1.02,false,[['今日は晴れ',0,1.02]]);
-  assert.deepEqual(ranges(app),[originalRange]);
-  app.page.result('今日は晴れです。',0,1.8,true,[['今日',0,.45],['は',.45,.63],['晴れ',.63,1.15],['です',1.15,1.8]]);
-  assert.equal(app.editor.value,'は晴れです。\n');
+  app.page.result('総会をかいかいします',0,1.1,false);
+  app.edit(7,7,'\n');app.send();
+  assert.equal(app.editor.value,'します');
+  app.page.result('総会を開会します',0,1.23,false);
+  assert.equal(app.editor.value,'します');
+  app.page.result('総会を開会します。',0,1.55,true);
+  assert.equal(app.editor.value,'します。\n');
   app.send();
-  assert.deepEqual(ranges(app),[originalRange,['は晴れです。',7200,28800]]);
+  assert.deepEqual(app.boxes.map(box=>box.text),['総会をかいかい','します。']);
 });
 
-test('「きょう」をIMEで「今日」に変換中に届いた確定結果は、変換終了後に残りの原稿を補う',()=>{
+test('同じ発話を2回F12で送った後、Azureが何度短くして戻しても送信済みの文は再表示されない',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(3*rate));
+  app.page.result('これより',0,.45,false);app.send();
+  app.page.result('これより株主総会を',0,1.1,false);
+  assert.equal(app.editor.value,'株主総会を');
+  app.send();
+  const sent=[['これより',0,7200],['株主総会を',7200,17600]];
+  assert.deepEqual(ranges(app),sent);
+  for(const [text,finish,expected] of [
+    ['これ',1.15,''],['これより株主総会を',1.3,''],
+    ['これより株主',1.4,''],['これより株主総会を開会',1.6,'開会'],
+  ]){
+    app.page.result(text,0,finish,false);
+    assert.equal(app.editor.value,expected,text);
+  }
+  app.page.result('これより株主総会を開会します。',0,2.1,true);
+  assert.equal(app.editor.value,'開会します。\n');
+  app.send();
+  assert.deepEqual(ranges(app),[...sent,['開会します。',17600,33600]]);
+});
+
+test('実際に繰り返した「はい」は同じ発話の2回目も、次の発話でも送れる',()=>{
   const app=desk();
   app.page.begin();app.page.add(new Int16Array(2*rate));
-  app.page.result('きょう',0,.4,false);
-  app.editor.setSelectionRange(0,3);
-  app.editor.dispatchEvent(new Event('compositionstart'));
-  app.edit(0,3,'今日');
-  app.page.result('今日は晴れです。',0,1.5,true,weatherWords);
-  assert.equal(app.editor.value,'今日');
-  assert.equal(app.boxes.length,0);
-  app.editor.dispatchEvent(new Event('compositionend'));
-  assert.equal(app.editor.value,'今日は晴れです。\n');
+  app.page.result('はい',0,.35,false);app.send();
+  app.page.result('は',0,.4,false);
+  assert.equal(app.editor.value,'');
+  app.page.result('はいはい',0,.7,false);
+  assert.equal(app.editor.value,'はい');app.send();
+  app.page.result('はいはい。',0,.85,true,[['はい',0,.35],['はい',.4,.7]]);
+  assert.equal(app.editor.value,'');
+  app.page.result('はい',1,1.35,false);
+  assert.equal(app.editor.value,'はい');
+  app.page.result('はい。',1,1.45,true,[['はい',1,1.35]]);
   app.send();
-  assert.deepEqual(ranges(app),[['今日は晴れです。',0,24000]]);
+  assert.deepEqual(ranges(app),[['はい',0,5600],['はい',5600,11200],['はい。',11200,21600]]);
 });
 
-test('語時刻がないケースでも「きょう」を送信した後の確定で未送信の続きを受け取る',()=>{
-  for(const [final,remainder] of [['きょうははれです。','ははれです。'],['今日は晴れです。','は晴れです。']]){
+test('「きょう」の送信位置と確定語「今日」の末尾が一致したとき、続きだけを戻す',()=>{
+  for(const revisedInterim of [false,true]){
     const app=desk();
     app.page.begin();app.page.add(new Int16Array(2*rate));
-    app.page.result('きょう',0,.4,false);app.send();
-    app.page.result(final,0,1.5,true);
-    assert.equal(app.editor.value,remainder+'\n');
+    app.page.result('きょう',0,.45,false);app.send();
+    if(revisedInterim){
+      app.page.result('今日は晴れ',0,1.02,false,[['今日は晴れ',0,1.02]]);
+      assert.equal(app.editor.value,'');
+    }
+    app.page.result('今日は晴れです。',0,1.8,true,[
+      ['今日',0,.45],['は',.45,.63],['晴れ',.63,1.15],['です',1.15,1.8],
+    ]);
+    assert.equal(app.editor.value,'は晴れです。\n');
     app.send();
-    assert.deepEqual(ranges(app),[['きょう',0,6400],[remainder,6400,24000]]);
+    assert.deepEqual(ranges(app),[['きょう',0,7200],['は晴れです。',7200,28800]]);
   }
 });
 
-test('確定結果が空の発話では途中原稿を残し、続く発話を別の行で取り込む',()=>{
+test('語の時刻が欠ける・ずれる・語の途中にあたる確定結果からは、続きの位置を推測しない',()=>{
+  for(const words of [
+    [],
+    [['今日',0,.60],['は',.60,.74],['晴れ',.74,1.15],['です',1.15,1.8]],
+    [['今日は',0,.675],['晴れ',.675,1.15],['です',1.15,1.8]],
+    [['今日',0,.45],['晴れ',.70,1.15],['です',1.15,1.8]],
+  ]){
+    const app=desk();
+    app.page.begin();app.page.add(new Int16Array(2*rate));
+    app.page.result('きょう',0,.45,false);app.send();
+    app.page.result('今日は晴れです。',0,1.8,true,words);
+    assert.equal(app.editor.value,'');
+    app.send();
+    assert.deepEqual(ranges(app),[['きょう',0,7200]]);
+  }
+});
+
+test('IME変換中は確定結果を保留し、変換終了後に未編集の続きだけを更新する',()=>{
   const app=desk();
   app.page.begin();app.page.add(new Int16Array(2*rate));
-  app.page.result('聞こえました',0,.75,false);
-  app.page.result('',0,.9,true);
-  app.page.result('次の発言',1,1.7,false);
-  assert.equal(app.editor.value,'聞こえました\n次の発言');
+  app.page.result('いま開会します',0,1.1,false);
+  app.editor.setSelectionRange(0,2);
+  app.editor.dispatchEvent(new Event('compositionstart'));
+  app.edit(0,2,'ただ今');
+  app.page.result('いま開会します。',0,1.4,true);
+  assert.equal(app.editor.value,'ただ今開会します');
+  app.editor.dispatchEvent(new Event('compositionend'));
+  assert.equal(app.editor.value,'ただ今開会します。\n');
+  app.send();
+  assert.deepEqual(app.boxes.map(box=>box.text),['ただ今開会します。']);
+});
+
+test('早期送信後の短縮・再表示でもIME変換した表記とデスクの改行を維持する',()=>{
+  const app=desk();
+  app.page.begin();app.page.add(new Int16Array(3*rate));
+  app.page.result('ただいま',0,.4,false);app.send();
+  app.page.result('ただいま議案についてせつめい',0,1.6,false);
+  app.edit(6,6,'\n');
+  app.editor.setSelectionRange(7,11);
+  app.editor.dispatchEvent(new Event('compositionstart'));
+  app.edit(7,11,'説明');
+  app.page.result('ただ',0,1.7,false);
+  app.page.result('ただいま議案についてせつめいします',0,2.1,false);
+  assert.equal(app.editor.value,'議案について\n説明');
+  app.editor.dispatchEvent(new Event('compositionend'));
+  assert.equal(app.editor.value,'議案について\n説明します');
+  app.page.result('ただいま議案についてせつめいします。',0,2.3,true);
   app.send();app.send();
-  assert.deepEqual(ranges(app),[['聞こえました',0,12000],['次の発言',12000,27200]]);
+  assert.deepEqual(app.boxes.map(box=>box.text),['ただいま','議案について','説明します。']);
 });
 
 test('保存されていた確定待ち設定は即時編集できる新版で開き、明示した従来版は維持する',async()=>{

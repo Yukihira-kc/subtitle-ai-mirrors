@@ -78,16 +78,20 @@ function appendPending(){
 function syncEdit(){
  const old=confirmedValue,value=editor.value;
  if(old===value)return;
+ if(sentPrefix)sentPrefix.canRecoverFinal=false;
  let a=0;
  while(a<editStart&&a<old.length&&a<value.length&&old[a]===value[a])a++;
  let b=old.length,c=value.length;
  while(b>a&&c>a&&old[b-1]===value[c-1]){b--;c--}
  protect(marks.slice(0,b));
  const replaced=marks.slice(a,b).filter(Boolean);
- if(continuityEnabled() && replaced.length && locked && replaced[0]===refs[0] && replaced.at(-1)===refs[locked-1]){
-  lockedSpelling=value.slice(a,c).trim();
- }
- const range=replaced.length?replaced[0]===replaced.at(-1)&&!continuityEnabled()?replaced[0]:{get begin(){return replaced[0].begin},get finish(){return replaced.at(-1).finish},approx:true}:null;
+ const first=replaced[0],last=replaced.at(-1);
+ const range=first===last ? first || null : {
+  get begin(){return first.begin},get finish(){return last.finish},approx:true,
+  sourceTail:last.sourceTail || last
+ };
+ // Keep the same recognition reference for editing while invalidating the original word-end audio hint.
+ if(continuityEnabled() && range && range===replaced[0])range.deskEdited=true;
  if(comparisonLogAvailable && range && range!==replaced[0])range.recognitionSources=recognitionSources(replaced);
  const insertion=Array.from({length:c-a},(_,i)=>value[a+i]==='\n'?null:range);
  marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw()
@@ -106,11 +110,12 @@ $('cut').onclick=()=>{
  const box={id:boxes.length+1,text,ranges,utterance,owner:null,sent:false};
  if(continuityEnabled()){
   const last=marks[offset+text.trimEnd().length-1],spoken=text.replace(/[\s。！？、,.!?]+$/u,'');
-  const word=last?.atWordEnd?last:spoken && marks[offset+spoken.length-1];
-  if(word?.atWordEnd)box.wordEnd=word.finish;
+  const word=last?.atWordEnd && !last.deskEdited?last:spoken && marks[offset+spoken.length-1];
+  if(word?.atWordEnd && !word.deskEdited)box.wordEnd=word.finish;
  }
  boxes.push(box);
  if(!boxAudio(box)){boxes.pop();return;}
+ rememberSentPrefix(ranges,length);
  protect(ranges);
  const a=Math.max(0,editor.selectionStart-length),b=Math.max(0,editor.selectionEnd-length);
  editor.setRangeText('',0,length,'start');editor.setSelectionRange(a,b);
@@ -373,16 +378,22 @@ async function stop(message){
 }
 function ticks(value){return Number(value)/10000000}
 let hypothesis='',refs=[],locked=0,utterance=1;
-let lockedFinish=null,lockedSource='',lockedSpelling='',revisitLock=false;
+let hypothesisStart=0,hypothesisFinish=0,sentPrefix=null;
 let azureSource=null;
 const deferred=[];
 function protect(ranges){
- for(const r of ranges){
-  const i=refs.indexOf(r);
-  if(i>=locked){
-   locked=i+1;lockedFinish=r.finish;lockedSource=hypothesis.slice(0,locked);lockedSpelling='';revisitLock=false;
-  }
- }
+ for(const r of ranges){const i=refs.indexOf(r);if(i>=0)locked=Math.max(locked,i+1)}
+}
+function rememberSentPrefix(ranges,removedLength){
+ if(!hypothesis)return;
+ const sentRefs=new Set(ranges.map(range=>range.sourceTail || range));
+ const end=refs.findLastIndex(range=>sentRefs.has(range))+1;
+ if(!end)return;
+ const entire=end===hypothesis.length && !editor.value.slice(removedLength).trim();
+ sentPrefix={
+  text:hypothesis.slice(0,end),start:hypothesisStart,finish:hypothesisFinish,
+  canRecoverFinal:entire && hypothesisFinish>hypothesisStart
+ };
 }
 function boxAudio(box){
  // A complete-AI box keeps the same WAV that the desk released with F12.
@@ -407,35 +418,62 @@ function boxAudio(box){
  box.audio=box.finish>box.begin?clip(box.begin,box.finish):null;
  return publishBox(box)
 }
+// Recover only a final's demonstrably new tail. A character-duration estimate
+// or a matching spelling later in a different utterance is not evidence here.
+function finalContinuationIndex(text,times,start,sent){
+ if(!sent?.canRecoverFinal || !sent.text || text.startsWith(sent.text) ||
+    !Number.isFinite(sent.start) || !Number.isFinite(sent.finish) || sent.finish<=sent.start)return null;
+ const tolerance=1/rate;
+ let first=true,previous=-Infinity,cut=null,nextSpoken=false;
+ for(let i=0;i<times.length;i++){
+  const part=times[i],spoken=!/[\s\p{P}]/u.test(text[i]);
+  if(!part.anchor){
+   if(spoken)return null; // Unmatched display words make their positions ambiguous.
+   continue;
+  }
+  if(first && Math.abs(sent.start-start)>tolerance && Math.abs(sent.start-part.begin)>tolerance)return null;
+  first=false;
+  if(!Number.isFinite(part.begin) || !Number.isFinite(part.finish) ||
+     part.begin<previous-tolerance || part.finish<=part.begin)return null;
+  previous=part.finish;
+  if(cut!==null){
+   nextSpoken ||= spoken;
+   if(nextSpoken && part.atWordEnd)return cut;
+  }else if(part.atWordEnd && Math.abs(part.finish-sent.finish)<=tolerance){
+   cut=i+1;
+  }else if(part.finish>sent.finish+tolerance)return null;
+ }
+ return null;
+}
 function receive(result,final,base=0,engine=selectedTier){
  if(composing){deferred.push([result,final,base,engine]);return}
- if(continuityEnabled() && final && result && !result.text)result=null;
  if(!result){
   // A stopped run can end on an interim hypothesis. Keep its text and timing references.
   if(hypothesis && editor.value && !editor.value.endsWith('\n'))pending.push({text:'\n',range:null});
-  azureSource=null;hypothesis='';refs=[];locked=0;lockedFinish=null;lockedSource='';lockedSpelling='';revisitLock=false;utterance++;appendPending();draw();return
+  azureSource=null;hypothesis='';refs=[];locked=0;sentPrefix=null;utterance++;appendPending();draw();return
  }
  const text=result.text||'';
  if(!text&&!final)return;
  const start=base+ticks(result.offset),stop=base+ticks(Number(result.offset)+Number(result.duration));
+ if(!final && text.length<locked && hypothesis.startsWith(text)){
+  // Azure can briefly retract into an already edited or sent prefix. Remove
+  // only the automatic tail, keeping our place in the protected original.
+  const stale=new Set(refs.slice(locked));
+  let tail=marks.length;
+  while(tail && stale.has(marks[tail-1]))tail--;
+  editor.setRangeText('',tail,editor.value.length,'preserve');
+  marks.length=tail;confirmedValue=editor.value;
+  refs.length=locked;hypothesis=hypothesis.slice(0,locked);
+  hypothesisFinish=NaN;
+  draw();return;
+ }
  let prefix=0,suffix=0;
  while(prefix<Math.min(text.length,hypothesis.length)&&text[prefix]===hypothesis[prefix])prefix++;
  while(suffix<Math.min(text.length,hypothesis.length)-prefix&&text.at(-1-suffix)===hypothesis.at(-1-suffix))suffix++;
- // A prefix retained by an earlier timing estimate is not new evidence of
- // what the desk sent. Re-evaluate it when Azure revises the word timings.
- if(revisitLock){prefix=0;suffix=0}
- const rewritten=continuityEnabled() && (revisitLock || locked>prefix);
- // A rewritten cumulative hypothesis can end in the same punctuation or
- // phrase as a much shorter interim. That suffix does not date the new words.
- if(rewritten && locked===hypothesis.length && stop>lockedFinish)suffix=0;
  const oldEnd=hypothesis.length-suffix,newEnd=text.length-suffix;
- let protectedEnd=null;
  function mapped(i){
-  if(protectedEnd!==null && i===locked)return protectedEnd;
   if(i<=prefix)return i;
-  if(protectedEnd!==null && i<=locked)return prefix+Math.round((i-prefix)*(protectedEnd-prefix)/(locked-prefix));
   if(i>=oldEnd)return i+newEnd-oldEnd;
-  if(protectedEnd!==null)return protectedEnd+Math.round((i-locked)*(newEnd-protectedEnd)/(oldEnd-locked));
   return prefix+Math.round((i-prefix)*(newEnd-prefix)/(oldEnd-prefix))
  }
  const times=Array.from({length:text.length},(_,i)=>({begin:start+(stop-start)*i/text.length,finish:start+(stop-start)*(i+1)/text.length,approx:true}));
@@ -450,7 +488,7 @@ function receive(result,final,base=0,engine=selectedTier){
    const pos=text.indexOf(label,cursor),t=base+ticks(w.Offset),duration=ticks(w.Duration);
    if(pos<0||!Number.isFinite(t)||!Number.isFinite(duration)||duration<=0||t<previous-1/rate||t+duration>stop+1/rate)continue;
    for(let n=0;n<label.length;n++)found.push({index:pos+n,begin:t+duration*n/label.length,finish:t+duration*(n+1)/label.length,
-    anchor:true,approx:label.length>1,wordEnd:pos+label.length,atWordEnd:final && n+1===label.length});
+    anchor:true,approx:label.length>1,atWordEnd:final && n+1===label.length});
    cursor=pos+label.length;previous=t+duration;
   }
   return found;
@@ -469,26 +507,6 @@ function receive(result,final,base=0,engine=selectedTier){
   for(let j=left;j<i;j++){times[j].begin=edge+(right-edge)*(j-left)/(i-left);times[j].finish=edge+(right-edge)*(j+1-left)/(i-left)}
   if(i<times.length){edge=times[i].finish;left=i+1}
  }
- if(rewritten && (revisitLock || locked<oldEnd || locked===oldEnd&&!suffix)){
-  const spelling=lockedSpelling || lockedSource;
-  const at=spelling?text.indexOf(spelling):-1;
-  if(at>=0 && at+spelling.length>=prefix && at+spelling.length<=newEnd &&
-     (at===0 || (spelling.length>1 && text.indexOf(spelling,at+1)<0 && times[at].begin<lockedFinish))){
-   protectedEnd=at+spelling.length;
-   revisitLock=false;
-  }else{
-   // A word end coinciding with the desk's frozen time maps exactly. A
-   // single word/timing span covering both sides still needs interpolation.
-   protectedEnd=prefix;
-   while(protectedEnd<newEnd && Number.isFinite(lockedFinish) && stop>start){
-    const first=times[protectedEnd],next=Math.min(first.wordEnd||protectedEnd+1,newEnd),last=times[next-1];
-    if(last.finish<=lockedFinish+1/rate){protectedEnd=next;continue}
-    if(first.finish>lockedFinish+1/rate)break;
-    protectedEnd++;
-   }
-   revisitLock=!final;
-  }
- }
  if(comparisonLogAvailable && times.length){
   azureSource ||= {engine};
   azureSource.text=text;
@@ -497,7 +515,12 @@ function receive(result,final,base=0,engine=selectedTier){
   for(const range of times)range.recognitionSource=azureSource;
  }
  const oldRefs=refs, keep=Math.max(prefix,locked);
- const cutIndex=mapped(keep);
+ let sentLength=0;
+ if(sentPrefix){
+  if(text.startsWith(sentPrefix.text))sentLength=sentPrefix.text.length;
+  else if(sentPrefix.text.startsWith(text))sentLength=text.length;
+ }
+ let cutIndex=Math.max(mapped(keep),sentLength);
  for(let i=0;i<oldRefs.length;i++){
   const a=mapped(i),b=mapped(i+1);
   if(times[a]&&b>a)Object.assign(oldRefs[i],{begin:times[a].begin,finish:times[b-1].finish,
@@ -506,6 +529,15 @@ function receive(result,final,base=0,engine=selectedTier){
  const stale=new Set(oldRefs.slice(keep));
  let tail=marks.length;
  while(tail&&stale.has(marks[tail-1]))tail--;
+ if(final && sentPrefix?.canRecoverFinal){
+  const exact=finalContinuationIndex(text,times,start,sentPrefix);
+  if(exact!==null && exact<cutIndex && editor.value.slice(0,tail)+text.slice(cutIndex)!==text.slice(exact)){
+   const automatic=new Set(oldRefs);
+   if(marks.every(mark=>mark && automatic.has(mark) && !mark.deskEdited)){
+    tail=0;cutIndex=exact;
+   }
+  }
+ }
  const caret=editor.selectionStart,sel=editor.selectionEnd,dir=editor.selectionDirection;
  const remainder=text.slice(cutIndex);
  const rest=final&&!editor.value&&cutIndex>0&&/^[。！？、,.!?]+$/.test(remainder)?'':remainder;
@@ -515,11 +547,12 @@ function receive(result,final,base=0,engine=selectedTier){
  marks=marks.slice(0,tail).concat(fresh);confirmedValue=editor.value;
  refs=times.map((r,i)=>i<prefix?oldRefs[i]:r);
  for(let i=0;i<keep;i++)if(mapped(i+1)>mapped(i))refs[mapped(i)]=oldRefs[i];
- locked=mapped(locked);hypothesis=text;
+ locked=Math.max(mapped(locked),sentLength);hypothesis=text;
+ hypothesisStart=start;hypothesisFinish=stop;
  for(const box of boxes)if(box.utterance===utterance)boxAudio(box);
  if(final){
   if(editor.value&&!editor.value.endsWith('\n'))pending.push({text:'\n',range:null});
-  azureSource=null;hypothesis='';refs=[];locked=0;lockedFinish=null;lockedSource='';lockedSpelling='';revisitLock=false;utterance++;appendPending()
+  azureSource=null;hypothesis='';refs=[];locked=0;sentPrefix=null;utterance++;appendPending()
  }
  draw()
 }
@@ -566,7 +599,7 @@ $('start').onclick=async()=>{
      recordFinalRecognition(e.result.text,run.engine,id);
     }
     receive(e.result,true,run.start/rate,run.engine);
-   }else if(e.result.reason===SpeechSDK.ResultReason.NoMatch && continuityEnabled() && (hypothesis||deferred.length)){
+   }else if(e.result.reason===SpeechSDK.ResultReason.NoMatch && (hypothesis || deferred.length)){
     receive(null,true,run.start/rate,run.engine);
    }
    $('partial').textContent='発話を待っています'
