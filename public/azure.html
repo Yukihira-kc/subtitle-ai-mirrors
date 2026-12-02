@@ -8,6 +8,16 @@
     <details id="gemini-dictionary" hidden></details>
     <nav id="roles" aria-label="担当切替"></nav>
     <details><summary>担当者の参加リンク</summary><div class="detail-body" id="invitations"></div></details>
+    <details id="unmatched-finals" hidden>
+      <summary id="unmatched-summary">確定原文を確認</summary>
+      <div class="detail-body" style="right:0">
+        <p id="unmatched-sent"></p>
+        <label>Azureの確定原文<textarea id="unmatched-text" readonly rows="3" style="width:100%"></textarea></label>
+        <p id="unmatched-help"></p>
+        <button type="button" id="unmatched-restore">選択した続きを編集欄に戻す</button>
+        <button type="button" id="unmatched-done">確認を終える</button>
+      </div>
+    </details>
     <button type="button" id="end-room">ルームを終了</button>
   </div>
 </header>
@@ -66,6 +76,45 @@ const $=id=>document.getElementById(id);
 </script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=continuity-1"></script><script src="/speech-usage.js"></script><script>
 const editor=$('pool');
 let composing=false,confirmedValue='',marks=[],pending=[],editStart=0;
+// Ambiguous final results stay available for this desk session. Only the desk
+// can choose a continuation, and only while its audio is still unassigned.
+const unmatchedFinals=[];
+function showUnmatchedFinal(){
+ const item=unmatchedFinals[0],panel=$('unmatched-finals');
+ panel.hidden=!item;
+ if(!item){panel.open=false;$('unmatched-text').value='';return}
+ $('unmatched-summary').textContent='確定原文を確認（'+unmatchedFinals.length+'件）';
+ $('unmatched-sent').textContent='送信済みの箱 '+item.box.id+'　'+item.box.text;
+ const field=$('unmatched-text');
+ if(field.dataset.box!==String(item.box.id)){
+  field.dataset.box=String(item.box.id);field.value=item.text;field.setSelectionRange(0,0);
+ }
+ const available=boxes.at(-1)===item.box;
+ $('unmatched-restore').disabled=!available || field.selectionStart===field.selectionEnd;
+ $('unmatched-help').textContent=available
+  ?'送信済みの範囲を特定できませんでした。必要な続きだけを選択して戻せます。'
+  :'後続の箱を送信済みです。ここで確定原文を確認できます。';
+}
+function keepUnmatchedFinal(text,times){
+ const box=boxes.at(-1);
+ if(!box)return;
+ unmatchedFinals.push({text,times,box});showUnmatchedFinal();
+}
+$('unmatched-finals').addEventListener('toggle',showUnmatchedFinal);
+$('unmatched-text').addEventListener('select',showUnmatchedFinal);
+$('unmatched-done').onclick=()=>{unmatchedFinals.shift();showUnmatchedFinal()};
+$('unmatched-restore').onclick=()=>{
+ const item=unmatchedFinals[0],field=$('unmatched-text');
+ if(!item || !item.times || composing || boxes.at(-1)!==item.box){showUnmatchedFinal();return}
+ const start=field.selectionStart,end=field.selectionEnd,text=item.text.slice(start,end);
+ if(!text.trim())return;
+ syncEdit();
+ editor.setRangeText(text+'\n',0,0,'preserve');
+ marks=item.times.slice(start,end).concat(null,marks);
+ confirmedValue=editor.value;
+ unmatchedFinals.shift();showUnmatchedFinal();$('unmatched-finals').open=false;
+ editor.focus();editor.setSelectionRange(text.length,text.length);draw();
+};
 function appendPending(){
  if(composing||!pending.length)return;
  const text=pending.map(item=>item.text).join('');
@@ -75,7 +124,71 @@ function appendPending(){
  for(const item of pending)for(let i=0;i<item.text.length;i++)marks.push(item.range);
  pending=[];confirmedValue=editor.value;draw()
 }
+const deskEditWords=typeof Intl.Segmenter==='function'?new Intl.Segmenter('ja',{granularity:'word'}):null;
+const pendingEditWords=new Set();
+function editedTimings(text,replaced){
+ const result=Array(text.length).fill(null);
+ if(!replaced.length || !text)return result;
+ // Azure can refine the original references after IME composition ends.
+ // Keep live endpoints even when one source character becomes several.
+ function point(range,fraction){
+  if(fraction===0)return range.begin;
+  if(fraction===1)return range.finish;
+  return range.begin+(range.finish-range.begin)*fraction;
+ }
+ function distribute(source,label,offset){
+  const count=Array.from(label.replaceAll('\n','')).length;
+  let pos=offset,i=0;
+  for(const ch of label){
+   if(ch!=='\n'){
+    const left=i*source.length, right=(i+1)*source.length;
+    const from=Math.floor(left/count), to=Math.ceil(right/count)-1;
+    const first=source[from],last=source[to];
+    const lo=left/count-from, hi=(right-to*count)/count;
+    const range=result[pos] || {approx:true,deskEdited:true,
+     get begin(){return point(this.first,this.lo)},get finish(){return point(this.last,this.hi)},
+     get editWordEnd(){return this.hi===1 && (this.last.atWordEnd || this.last.editWordEnd)},
+     get sourceTail(){return this.last.sourceTail || this.last}};
+    Object.assign(range,{first,last,lo,hi});
+    if(comparisonLogAvailable)range.recognitionSources=recognitionSources(source.slice(from,to+1));
+    result.fill(range,pos,pos+ch.length);
+    i++;
+   }
+   pos+=ch.length;
+  }
+ }
+ // Use the actual word durations when Azure and the edited Japanese terms
+ // have corresponding boundaries. This is still an estimated text alignment.
+ const segments=replaced.length>1 && deskEditWords ?
+  Array.from(deskEditWords.segment(text)).filter(part=>part.isWordLike) : [];
+ function alignWords(){
+  if(segments.length<2)return false;
+  const words=[];
+  let start=0;
+  for(let i=0;i<replaced.length;i++){
+   if(replaced[i].atWordEnd || replaced[i].editWordEnd){
+    words.push(replaced.slice(start,i+1));start=i+1;
+   }
+  }
+  if(start<replaced.length)words.push(replaced.slice(start));
+  if(segments.length!==words.length)return false;
+  segments.forEach((part,i)=>distribute(words[i],part.segment,part.index));
+  return true;
+ }
+ if(!alignWords()){
+  distribute(replaced,text,0);
+  // Azure may return word times after the conversion. Recheck before another
+  // edit or F12, without delaying the desk or changing an already published WAV.
+  if(hypothesis && segments.length>1 && segments.map(part=>part.segment).join('')===text.replaceAll('\n','')){
+   pendingEditWords.add({utterance,alignWords});
+  }
+ }
+ return result;
+}
 function syncEdit(){
+ for(const edit of pendingEditWords){
+  if(edit.alignWords() || edit.utterance!==utterance)pendingEditWords.delete(edit);
+ }
  const old=confirmedValue,value=editor.value;
  if(old===value)return;
  if(sentPrefix)sentPrefix.canRecoverFinal=false;
@@ -85,13 +198,15 @@ function syncEdit(){
  while(b>a&&c>a&&old[b-1]===value[c-1]){b--;c--}
  protect(marks.slice(0,b));
  const replaced=marks.slice(a,b).filter(Boolean);
+ if(continuityEnabled()){
+  const insertion=editedTimings(value.slice(a,c),replaced);
+  marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw();return
+ }
  const first=replaced[0],last=replaced.at(-1);
  const range=first===last ? first || null : {
   get begin(){return first.begin},get finish(){return last.finish},approx:true,
   sourceTail:last.sourceTail || last
  };
- // Keep the same recognition reference for editing while invalidating the original word-end audio hint.
- if(continuityEnabled() && range && range===replaced[0])range.deskEdited=true;
  if(comparisonLogAvailable && range && range!==replaced[0])range.recognitionSources=recognitionSources(replaced);
  const insertion=Array.from({length:c-a},(_,i)=>value[a+i]==='\n'?null:range);
  marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw()
@@ -119,7 +234,8 @@ $('cut').onclick=()=>{
  protect(ranges);
  const a=Math.max(0,editor.selectionStart-length),b=Math.max(0,editor.selectionEnd-length);
  editor.setRangeText('',0,length,'start');editor.setSelectionRange(a,b);
- marks.splice(0,length);confirmedValue=editor.value;flushStoppedAudio();draw();editor.focus()
+ marks.splice(0,length);confirmedValue=editor.value;flushStoppedAudio();draw();editor.focus();
+ if(unmatchedFinals.length){unmatchedFinals.at(-1).times=null;showUnmatchedFinal()}
 };
 let rate=16000,pcm=[],total=0;
 // These positions refer to the PCM captured by this page, independent of SDK utterances.
@@ -390,8 +506,11 @@ function rememberSentPrefix(ranges,removedLength){
  const end=refs.findLastIndex(range=>sentRefs.has(range))+1;
  if(!end)return;
  const entire=end===hypothesis.length && !editor.value.slice(removedLength).trim();
+ const previousEnd=sentContinuationIndex(hypothesis,true);
+ const original=previousEnd!==null && previousEnd<=end ?
+  (sentPrefix.original || sentPrefix.text)+hypothesis.slice(previousEnd,end) : '';
  sentPrefix={
-  text:hypothesis.slice(0,end),start:hypothesisStart,finish:hypothesisFinish,
+  text:hypothesis.slice(0,end),original,start:hypothesisStart,finish:hypothesisFinish,
   canRecoverFinal:entire && hypothesisFinish>hypothesisStart
  };
 }
@@ -418,12 +537,56 @@ function boxAudio(box){
  box.audio=box.finish>box.begin?clip(box.begin,box.finish):null;
  return publishBox(box)
 }
-// Recover only a final's demonstrably new tail. A character-duration estimate
-// or a matching spelling later in a different utterance is not evidence here.
+// Katakana and hiragana syllables have the same width here, so matching on
+// this spelling preserves every textarea index in the original SDK result.
+function kanaKey(text){
+ return text.replace(/[ァ-ヶ]/gu,ch=>String.fromCharCode(ch.charCodeAt(0)-0x60));
+}
+function sentContinuationIndex(text,final){
+ const sent=sentPrefix;
+ if(!sent)return null;
+ const current=kanaKey(text),primary=kanaKey(sent.text),original=kanaKey(sent.original || '');
+ if(original && current.startsWith(original))return original.length;
+ if(current.startsWith(primary))return primary.length;
+ if(primary.startsWith(current) || original.startsWith(current))return text.length;
+ // Only an opening transcribed back into kana can support a *reading* followed
+ // by an unchanged ending. A different kanji word or abbreviation is its own
+ // hypothesis; sharing the start of the next word is not a reason to drop it.
+ const kana=/^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u;
+ if(!final && !sent.rewriteLead && sent.canRecoverFinal && text.length<=sent.text.length &&
+    /\p{Script=Han}/u.test(sent.text) && kana.test(text) && hypothesis.startsWith(sent.text) &&
+    !primary.endsWith(current.at(-1))){
+  sent.rewriteLead=current;
+ }
+ const lead=sent.rewriteLead;
+ if(!lead || !current.startsWith(lead) || !sent.canRecoverFinal)return null;
+ // The Azure opening can itself arrive in pieces, e.g. ほん → ほんじつ. The
+ // rest of the sent spelling must actually reappear after that reading.
+ for(let i=1;i<primary.length;i++){
+  const ending=primary.slice(i);
+  if(ending.length===1 && !/^\p{Script=Han}+[\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(primary))continue;
+  if(ending.length>1 && !/\p{Script=Han}/u.test(ending))continue;
+  const position=current.indexOf(ending,lead.length);
+  if(position<0)continue;
+  const extension=current.slice(lead.length,position);
+  if(!extension || (ending.length>1 && kana.test(extension))){
+   sent.readingPending=false;
+   return position+ending.length;
+  }
+ }
+ // No evidence yet for the end of the submitted words. The final can provide
+ // word offsets; without those it remains accessible for manual selection.
+ if(final)return null;
+ sent.readingPending=true;
+ return text.length;
+}
+// Compare final word edges on the same utterance clock. Allow small differences
+// between an interim result duration and the final word offset, but require a
+// unique word end and a following spoken word with its own timing.
 function finalContinuationIndex(text,times,start,sent){
- if(!sent?.canRecoverFinal || !sent.text || text.startsWith(sent.text) ||
+ if(!sent?.canRecoverFinal || !sent.text || text.startsWith(sent.text) || (sent.original && text.startsWith(sent.original)) ||
     !Number.isFinite(sent.start) || !Number.isFinite(sent.finish) || sent.finish<=sent.start)return null;
- const tolerance=1/rate;
+ const tolerance=.030;
  let first=true,previous=-Infinity,cut=null,nextSpoken=false;
  for(let i=0;i<times.length;i++){
   const part=times[i],spoken=!/[\s\p{P}]/u.test(text[i]);
@@ -434,13 +597,14 @@ function finalContinuationIndex(text,times,start,sent){
   if(first && Math.abs(sent.start-start)>tolerance && Math.abs(sent.start-part.begin)>tolerance)return null;
   first=false;
   if(!Number.isFinite(part.begin) || !Number.isFinite(part.finish) ||
-     part.begin<previous-tolerance || part.finish<=part.begin)return null;
+     part.begin<previous-1/rate || part.finish<=part.begin)return null;
   previous=part.finish;
-  if(cut!==null){
+  if(part.atWordEnd && Math.abs(part.finish-sent.finish)<=tolerance){
+   if(cut!==null)return null;
+   cut=i+1;
+  }else if(cut!==null){
    nextSpoken ||= spoken;
    if(nextSpoken && part.atWordEnd)return cut;
-  }else if(part.atWordEnd && Math.abs(part.finish-sent.finish)<=tolerance){
-   cut=i+1;
   }else if(part.finish>sent.finish+tolerance)return null;
  }
  return null;
@@ -515,11 +679,7 @@ function receive(result,final,base=0,engine=selectedTier){
   for(const range of times)range.recognitionSource=azureSource;
  }
  const oldRefs=refs, keep=Math.max(prefix,locked);
- let sentLength=0;
- if(sentPrefix){
-  if(text.startsWith(sentPrefix.text))sentLength=sentPrefix.text.length;
-  else if(sentPrefix.text.startsWith(text))sentLength=text.length;
- }
+ const textBoundary=sentContinuationIndex(text,final),sentLength=textBoundary ?? 0;
  let cutIndex=Math.max(mapped(keep),sentLength);
  for(let i=0;i<oldRefs.length;i++){
   const a=mapped(i),b=mapped(i+1);
@@ -529,13 +689,19 @@ function receive(result,final,base=0,engine=selectedTier){
  const stale=new Set(oldRefs.slice(keep));
  let tail=marks.length;
  while(tail&&stale.has(marks[tail-1]))tail--;
- if(final && sentPrefix?.canRecoverFinal){
-  const exact=finalContinuationIndex(text,times,start,sentPrefix);
-  if(exact!==null && exact<cutIndex && editor.value.slice(0,tail)+text.slice(cutIndex)!==text.slice(exact)){
+ let restoredBoundary=null;
+ if(sentPrefix?.canRecoverFinal){
+  const exact=(final ? finalContinuationIndex(text,times,start,sentPrefix) : null) ?? textBoundary;
+  if(final && exact===null && sentPrefix.readingPending && !editor.value)cutIndex=text.length;
+  if(exact!==null && editor.value.slice(0,tail)+text.slice(cutIndex)!==text.slice(exact)){
    const automatic=new Set(oldRefs);
    if(marks.every(mark=>mark && automatic.has(mark) && !mark.deskEdited)){
-    tail=0;cutIndex=exact;
+    tail=0;cutIndex=exact;restoredBoundary=exact;
    }
+  }else if(final && exact===null && !editor.value.slice(0,tail).trim() &&
+    !/[\p{L}\p{N}]/u.test(text.slice(cutIndex)) && stop>sentPrefix.finish+.030 &&
+    times.some((part,i)=>/[\p{L}\p{N}]/u.test(text[i]) && (!part.anchor || part.finish>sentPrefix.finish+.030))){
+   keepUnmatchedFinal(text,times);
   }
  }
  const caret=editor.selectionStart,sel=editor.selectionEnd,dir=editor.selectionDirection;
@@ -547,7 +713,10 @@ function receive(result,final,base=0,engine=selectedTier){
  marks=marks.slice(0,tail).concat(fresh);confirmedValue=editor.value;
  refs=times.map((r,i)=>i<prefix?oldRefs[i]:r);
  for(let i=0;i<keep;i++)if(mapped(i+1)>mapped(i))refs[mapped(i)]=oldRefs[i];
- locked=Math.max(mapped(locked),sentLength);hypothesis=text;
+ if(restoredBoundary!==null){
+  for(let i=0;i<fresh.length;i++)refs[cutIndex+i]=fresh[i];
+ }
+ locked=restoredBoundary ?? Math.max(mapped(locked),sentLength);hypothesis=text;
  hypothesisStart=start;hypothesisFinish=stop;
  for(const box of boxes)if(box.utterance===utterance)boxAudio(box);
  if(final){
@@ -559,7 +728,7 @@ function receive(result,final,base=0,engine=selectedTier){
 document.addEventListener('keydown',e=>{
  if(role!=='デスク'||e.key!=='F12')return;
  e.preventDefault();e.stopPropagation();
- if(!e.repeat&&!composing&&!e.isComposing&&e.keyCode!==229)$('cut').click()
+ if(!e.repeat&&!composing&&!e.isComposing&&e.keyCode!==229&&!e.target?.closest?.('#unmatched-finals'))$('cut').click()
 },true);
 $('start').onclick=async()=>{
  if($('start').disabled)return;
