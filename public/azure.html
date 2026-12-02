@@ -92,7 +92,7 @@ function showUnmatchedFinal(){
  const available=boxes.at(-1)===item.box;
  $('unmatched-restore').disabled=!available || field.selectionStart===field.selectionEnd;
  $('unmatched-help').textContent=available
-  ?'送信済みの範囲を特定できませんでした。必要な続きだけを選択して戻せます。'
+  ?'手修正した原稿は編集欄に残っています。確定原文から必要な続きを選んで戻せます。'
   :'後続の箱を送信済みです。ここで確定原文を確認できます。';
 }
 function keepUnmatchedFinal(text,times){
@@ -185,21 +185,114 @@ function editedTimings(text,replaced){
  }
  return result;
 }
+// Split an IME replacement at exact, ordered words the original timing marks
+// and the new text still share. Allocate only the changed pieces on each side.
+function remapEditedTiming(original,text,source,preceding){
+ const baseline=editedTimings(text,source.filter(Boolean));
+ if(!deskEditWords || !source.some(Boolean) || !text)return baseline;
+ const targets=Array.from(deskEditWords.segment(text)).filter(part=>part.isWordLike);
+ if(!targets.some(part=>original.includes(part.segment)))return baseline;
+ const targetOffsets=uniqueOffsets(targets);
+ function uniqueOffsets(parts){
+  const offsets=new Map();
+  for(const part of parts)offsets.set(part.segment,offsets.has(part.segment)?-1:part.index);
+  return offsets;
+ }
+ function anchoredTimings(){
+  const originalWords=[];
+  let start=0;
+  for(let i=0;i<source.length;i++){
+   const mark=source[i];
+   if(!mark){start=i+1;continue}
+   if(mark.atWordEnd || mark.editWordEnd){
+    // Selection can begin halfway through a word. Its surviving suffix
+    // alone cannot identify that word's original start.
+    if(start>0 || !preceding || preceding.atWordEnd || preceding.editWordEnd){
+     originalWords.push({segment:original.slice(start,i+1),index:start});
+    }
+    start=i+1;
+   }
+  }
+  const from=uniqueOffsets(originalWords);
+  const anchors=originalWords.filter(part=>from.get(part.segment)>=0 && targetOffsets.get(part.segment)>=0);
+  if(!anchors.length)return null;
+  // Reordered or otherwise conflicting matches do not establish a time mapping.
+  if(anchors.some((part,i)=>i && targetOffsets.get(part.segment)<targetOffsets.get(anchors[i-1].segment)))return null;
+  const result=baseline.slice();
+  let a=0,b=0;
+  function boundGap(end,targetEnd){
+   const gap=source.slice(a,end),firstMark=gap.find(Boolean),lastMark=gap.findLast(Boolean);
+   if(!firstMark){result.fill(null,b,targetEnd);return}
+   // Inside an ambiguous conversion, retain the established estimates unless
+   // they would cross a surviving word. Anchor only the two outside edges.
+   let first=b,last=targetEnd-1;
+   while(first<=last && !result[first])first++;
+   while(last>=first && !result[last])last--;
+   function clamp(time){return Math.max(firstMark.begin,Math.min(lastMark.finish,time))}
+   for(let i=first;i<=last;i++){
+    const mark=result[i];
+    if(!mark)continue;
+    const tail=i===last?lastMark:mark;
+    const range={deskEdited:true,approx:true,
+     get begin(){return i===first?firstMark.begin:clamp(mark.begin)},
+     get finish(){return i===last?lastMark.finish:clamp(mark.finish)},
+     get editWordEnd(){return tail.atWordEnd || tail.editWordEnd},
+     get sourceTail(){return tail.sourceTail || tail}};
+    if(comparisonLogAvailable)range.recognitionSources=recognitionSources([firstMark,mark,lastMark]);
+    result[i]=range;
+   }
+  }
+  for(const part of anchors){
+   const i=part.index,j=targetOffsets.get(part.segment),n=part.segment.length;
+   boundGap(i,j);
+   for(let k=0;k<n;k++)result[j+k]=source[i+k];
+   a=i+n;b=j+n;
+  }
+  boundGap(source.length,text.length);
+  return result;
+ }
+ const aligned=anchoredTimings();
+ if(aligned || !hypothesis)return aligned || baseline;
+ // Keep the returned marks live when the IME conversion happens before Azure
+ // supplies word times. F12 can use the current estimate without waiting.
+ let current=baseline;
+ pendingEditWords.add({utterance,alignWords(){
+  const aligned=anchoredTimings();
+  if(!aligned)return false;
+  current=aligned;return true;
+ }});
+ return baseline.map((initial,i)=>initial && ({
+  get begin(){return current[i]?.begin},get finish(){return current[i]?.finish},
+  get approx(){return current[i]?.approx},get deskEdited(){return current[i]?.deskEdited},
+  get atWordEnd(){return current[i]?.atWordEnd},get editWordEnd(){return current[i]?.editWordEnd},
+  get sourceTail(){return current[i]?.sourceTail || current[i]},
+  get recognitionSource(){return current[i]?.recognitionSource},
+  get recognitionSources(){return current[i]?.recognitionSources}
+ }));
+}
 function syncEdit(){
  for(const edit of pendingEditWords){
   if(edit.alignWords() || edit.utterance!==utterance)pendingEditWords.delete(edit);
  }
  const old=confirmedValue,value=editor.value;
  if(old===value)return;
- if(sentPrefix)sentPrefix.canRecoverFinal=false;
  let a=0;
  while(a<editStart&&a<old.length&&a<value.length&&old[a]===value[a])a++;
  let b=old.length,c=value.length;
  while(b>a&&c>a&&old[b-1]===value[c-1]){b--;c--}
  protect(marks.slice(0,b));
  const replaced=marks.slice(a,b).filter(Boolean);
+ if(sentPrefix && refs.length){
+  // Typing in the empty desk field after F12 does not edit the incoming
+  // recognition. Text typed into or just after a recognized phrase does
+  // anchor that phrase (for example when adding a comma after it).
+  const current=mark=>mark && refs.includes(mark.sourceTail || mark);
+  if(replaced.some(current) || (a===b && current(marks[a-1]))){
+   sentPrefix.editedRecognition=true;
+  }
+ }
  if(continuityEnabled()){
-  const insertion=editedTimings(value.slice(a,c),replaced);
+  const insertion=remapEditedTiming(old.slice(a,b),value.slice(a,c),marks.slice(a,b),marks[a-1]);
   marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw();return
  }
  const first=replaced[0],last=replaced.at(-1);
@@ -506,11 +599,17 @@ function rememberSentPrefix(ranges,removedLength){
  const end=refs.findLastIndex(range=>sentRefs.has(range))+1;
  if(!end)return;
  const entire=end===hypothesis.length && !editor.value.slice(removedLength).trim();
- const previousEnd=sentContinuationIndex(hypothesis,true);
- const original=previousEnd!==null && previousEnd<=end ?
+ const previousEnd=sentPrefix && hypothesisStart>sentPrefix.start && hypothesisStart>=sentPrefix.finish-1/rate
+  ? null : sentContinuationIndex(hypothesis);
+ const original=previousEnd>0 && previousEnd<=end ?
   (sentPrefix.original || sentPrefix.text)+hypothesis.slice(previousEnd,end) : '';
+ // Two full F12 submissions can cover the same utterance in different
+ // spellings. Keep the first one as evidence for the final word timings.
+ const prior=entire && previousEnd===null && sentPrefix?.canRecoverFinal && !sentPrefix.editedRecognition &&
+  Math.abs(sentPrefix.start-hypothesisStart)<=1/rate && hypothesisFinish>sentPrefix.finish
+  ? {text:sentPrefix.text,finish:sentPrefix.finish} : null;
  sentPrefix={
-  text:hypothesis.slice(0,end),original,start:hypothesisStart,finish:hypothesisFinish,
+  text:hypothesis.slice(0,end),original,prior,start:hypothesisStart,finish:hypothesisFinish,
   canRecoverFinal:entire && hypothesisFinish>hypothesisStart
  };
 }
@@ -542,51 +641,72 @@ function boxAudio(box){
 function kanaKey(text){
  return text.replace(/[ァ-ヶ]/gu,ch=>String.fromCharCode(ch.charCodeAt(0)-0x60));
 }
-function sentContinuationIndex(text,final){
+function sentContinuationIndex(text){
  const sent=sentPrefix;
  if(!sent)return null;
- const current=kanaKey(text),primary=kanaKey(sent.text),original=kanaKey(sent.original || '');
- if(original && current.startsWith(original))return original.length;
- if(current.startsWith(primary))return primary.length;
- if(primary.startsWith(current) || original.startsWith(current))return text.length;
- // Only an opening transcribed back into kana can support a *reading* followed
- // by an unchanged ending. A different kanji word or abbreviation is its own
- // hypothesis; sharing the start of the next word is not a reason to drop it.
- const kana=/^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u;
- if(!final && !sent.rewriteLead && sent.canRecoverFinal && text.length<=sent.text.length &&
-    /\p{Script=Han}/u.test(sent.text) && kana.test(text) && hypothesis.startsWith(sent.text) &&
-    !primary.endsWith(current.at(-1))){
-  sent.rewriteLead=current;
+ const current=kanaKey(text);
+ let boundary=null;
+ for(const form of [sent.text,sent.original,sent.revised]){
+  if(!form)continue;
+  const known=kanaKey(form);
+  if(known.startsWith(current))return text.length;
+  if(current.startsWith(known))boundary=Math.max(boundary || 0,known.length);
  }
- const lead=sent.rewriteLead;
- if(!lead || !current.startsWith(lead) || !sent.canRecoverFinal)return null;
- // The Azure opening can itself arrive in pieces, e.g. ほん → ほんじつ. The
- // rest of the sent spelling must actually reappear after that reading.
- for(let i=1;i<primary.length;i++){
-  const ending=primary.slice(i);
-  if(ending.length===1 && !/^\p{Script=Han}+[\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(primary))continue;
-  if(ending.length>1 && !/\p{Script=Han}/u.test(ending))continue;
-  const position=current.indexOf(ending,lead.length);
-  if(position<0)continue;
-  const extension=current.slice(lead.length,position);
-  if(!extension || (ending.length>1 && kana.test(extension))){
-   sent.readingPending=false;
-   return position+ending.length;
-  }
+ return boundary;
+}
+function submittedBoundary(text,start,stop){
+ const sent=sentPrefix;
+ if(!sent)return null;
+ // A new recognition interval can start before Azure delivers the last
+ // final. Even identical words from later audio belong to the next box.
+ if(start>sent.start && start>=sent.finish-1/rate)return 0;
+ const known=sentContinuationIndex(text);
+ // Only learn alternate spellings while Azure is reporting the audio the
+ // desk already sent. Once the interval grows, an ending found later in
+ // the string can be a second, genuinely spoken occurrence.
+ const sameStart=Math.abs(start-sent.start)<=1/rate;
+ const sameAudio=stop<=sent.finish+1/rate;
+ if(sent.canRecoverFinal && sameStart && sameAudio && stop>=start && text){
+  if(Math.abs(stop-sent.finish)<=1/rate && known!==text.length)sent.revised=text;
+  return text.length;
  }
- // No evidence yet for the end of the submitted words. The final can provide
- // word offsets; without those it remains accessible for manual selection.
- if(final)return null;
- sent.readingPending=true;
- return text.length;
+ return known;
 }
 // Compare final word edges on the same utterance clock. Allow small differences
 // between an interim result duration and the final word offset, but require a
 // unique word end and a following spoken word with its own timing.
+function previousSpellingBoundary(text,times,start,sent,tolerance){
+ const prior=sent.prior;
+ if(!prior || Math.abs(start-sent.start)>1/rate)return null;
+ const older=kanaKey(prior.text),latest=kanaKey(sent.text),current=kanaKey(text);
+ if(!current.startsWith(older))return null;
+ const shared=older.slice(-2),at=latest.indexOf(shared);
+ if(!/^[\p{L}\p{N}]{2}$/u.test(shared) || at<0 || latest.indexOf(shared,at+1)>=0 ||
+    older.indexOf(shared)!==older.length-shared.length)return null;
+ const tail=latest.slice(at+shared.length),end=older.length+tail.length;
+ if(!tail || !current.startsWith(tail,older.length))return null;
+ // The earlier box matches literally. Without word times the matching tail
+ // could have been spoken again after the second F12.
+ if(!times.some(part=>part.anchor))return older.length;
+ if(!times[end-1]?.atWordEnd)return null;
+ const matchingEnds=times.filter(part=>part.atWordEnd && Math.abs(part.finish-prior.finish)<=tolerance);
+ if(matchingEnds.length!==1 || times[older.length-1]!==matchingEnds[0])return null;
+ // Each word in the common tail must already have started in the second
+ // box. A later repetition with the same spelling is new speech.
+ let wordStart=true;
+ for(let i=older.length;i<end;i++){
+  const part=times[i];
+  if(!part.anchor || (wordStart && part.begin>=sent.finish-1/rate))return null;
+  wordStart=part.atWordEnd;
+ }
+ return end;
+}
 function finalContinuationIndex(text,times,start,sent){
  if(!sent?.canRecoverFinal || !sent.text || text.startsWith(sent.text) || (sent.original && text.startsWith(sent.original)) ||
     !Number.isFinite(sent.start) || !Number.isFinite(sent.finish) || sent.finish<=sent.start)return null;
  const tolerance=.030;
+ const earlier=previousSpellingBoundary(text,times,start,sent,tolerance);
+ if(earlier!==null)return earlier;
  let first=true,previous=-Infinity,cut=null,nextSpoken=false;
  for(let i=0;i<times.length;i++){
   const part=times[i],spoken=!/[\s\p{P}]/u.test(text[i]);
@@ -619,7 +739,29 @@ function receive(result,final,base=0,engine=selectedTier){
  const text=result.text||'';
  if(!text&&!final)return;
  const start=base+ticks(result.offset),stop=base+ticks(Number(result.offset)+Number(result.duration));
- if(!final && text.length<locked && hypothesis.startsWith(text)){
+ if(sentPrefix && hypothesis && start>hypothesisStart && start>=hypothesisFinish-1/rate){
+  // The next interval may begin without a final for the previous one.
+  // Keep the previous draft and its original marks before starting a new line.
+  const previous=new Set(refs);
+  if(marks.some(mark=>mark && previous.has(mark.sourceTail || mark)))receive(null,true);
+ }
+ const textBoundary=submittedBoundary(text,start,stop);
+ if(!final && sentPrefix && !sentPrefix.editedRecognition && textBoundary!==0 &&
+    (textBoundary===text.length || text.length<hypothesis.length)){
+  // A cumulative hypothesis can retract over the cut after the desk has
+  // already seen the continuation. Keep those exact characters and their
+  // original recording marks so the desk can still send them immediately.
+  const automatic=new Set(refs);
+  let left=marks.length;
+  while(left && automatic.has(marks[left-1]))left--;
+  if(left<marks.length){
+   if(textBoundary===text.length || !text.includes(editor.value.slice(left))){
+    sentPrefix.retractedDraft ||= {first:marks[left],text:editor.value.slice(left)};
+   }
+   if(textBoundary===text.length)return;
+  }
+ }
+ if(!final && textBoundary!==0 && text.length<locked && hypothesis.startsWith(text)){
   // Azure can briefly retract into an already edited or sent prefix. Remove
   // only the automatic tail, keeping our place in the protected original.
   const stale=new Set(refs.slice(locked));
@@ -679,7 +821,7 @@ function receive(result,final,base=0,engine=selectedTier){
   for(const range of times)range.recognitionSource=azureSource;
  }
  const oldRefs=refs, keep=Math.max(prefix,locked);
- const textBoundary=sentContinuationIndex(text,final),sentLength=textBoundary ?? 0;
+ const sentLength=textBoundary ?? 0;
  let cutIndex=Math.max(mapped(keep),sentLength);
  for(let i=0;i<oldRefs.length;i++){
   const a=mapped(i),b=mapped(i+1);
@@ -691,17 +833,49 @@ function receive(result,final,base=0,engine=selectedTier){
  while(tail&&stale.has(marks[tail-1]))tail--;
  let restoredBoundary=null;
  if(sentPrefix?.canRecoverFinal){
-  const exact=(final ? finalContinuationIndex(text,times,start,sentPrefix) : null) ?? textBoundary;
-  if(final && exact===null && sentPrefix.readingPending && !editor.value)cutIndex=text.length;
-  if(exact!==null && editor.value.slice(0,tail)+text.slice(cutIndex)!==text.slice(exact)){
+  const wordBoundary=final && textBoundary!==0 ? finalContinuationIndex(text,times,start,sentPrefix) : null;
+  const exact=wordBoundary ?? textBoundary;
+  if(!sentPrefix.editedRecognition){
    const automatic=new Set(oldRefs);
-   if(marks.every(mark=>mark && automatic.has(mark) && !mark.deskEdited)){
-    tail=0;cutIndex=exact;restoredBoundary=exact;
+   tail=marks.length;
+   while(tail && automatic.has(marks[tail-1]))tail--;
+   // Include ambiguous new speech in the editable draft immediately. Only
+   // remove a prefix matched to a submitted spelling or a timed word end.
+   cutIndex=exact ?? 0;
+   restoredBoundary=cutIndex;
+  }else{
+   // Knowing where the submitted box ends doesn't tell us whether Azure
+   // has also rewritten words the desk edited *after* that box. Remember a
+   // conflict through subsequent identical interims until the final arrives.
+   const oldStart=sentContinuationIndex(hypothesis) ?? 0;
+   const oldProtected=hypothesis.slice(oldStart,locked);
+   const revised=text.slice(exact ?? 0,mapped(locked));
+   if(exact===null || (oldProtected && kanaKey(oldProtected)!==kanaKey(revised))){
+    sentPrefix.revisionConflict=true;
    }
-  }else if(final && exact===null && !editor.value.slice(0,tail).trim() &&
-    !/[\p{L}\p{N}]/u.test(text.slice(cutIndex)) && stop>sentPrefix.finish+.030 &&
-    times.some((part,i)=>/[\p{L}\p{N}]/u.test(text[i]) && (!part.anchor || part.finish>sentPrefix.finish+.030))){
-   keepUnmatchedFinal(text,times);
+   if(final && sentPrefix.revisionConflict && /[\p{L}\p{N}]/u.test(text) && stop>sentPrefix.finish+1/rate){
+    keepUnmatchedFinal(text,times);
+   }
+  }
+ }
+ const saved=sentPrefix?.retractedDraft;
+ if(saved && !sentPrefix.editedRecognition){
+  const left=marks.indexOf(saved.first);
+  if(left<0 || !editor.value.startsWith(saved.text,left)){
+   delete sentPrefix.retractedDraft;
+  }else{
+   cutIndex=restoredBoundary ?? textBoundary ?? 0;
+   const offered=text.slice(cutIndex);
+   if(offered.includes(saved.text)){
+    // The earlier continuation has returned. Use the current result once.
+    tail=left;
+    delete sentPrefix.retractedDraft;
+   }else{
+    // Both the still-unsent continuation and the newly reported, uncertain
+    // words stay available. The desk decides what to send.
+    tail=left+saved.text.length;
+   }
+   restoredBoundary=cutIndex;
   }
  }
  const caret=editor.selectionStart,sel=editor.selectionEnd,dir=editor.selectionDirection;

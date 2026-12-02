@@ -169,6 +169,37 @@ test('IMEで複数語を変換してから改行しても、各箱が対応す�
   }
 });
 
+test('「4月21日｜に、」は読点を同時に変換しても後から加えても、助詞の前の同じ原音で切れる',()=>{
+  const pcm=Int16Array.from({length:27200},(_,i)=>i<25600?500:-1600);
+  for(const commaInComposition of [true,false]){
+    const app=desk();app.page.begin();app.page.add(pcm.slice());
+    const reading='しがつにじゅういちにちに';
+    app.page.result(reading,0,1.7,true,[['しがつ',0,.5],['にじゅういちにち',.5,1.6],['に',1.6,1.7]]);
+    app.editor.setSelectionRange(0,reading.length);
+    app.editor.dispatchEvent(new Event('compositionstart'));
+    app.edit(0,reading.length,commaInComposition?'4月21日に、':'4月21日に');
+    app.editor.dispatchEvent(new Event('compositionend'));
+    if(!commaInComposition)app.edit(6,6,'、');
+    app.edit(5,5,'\n');app.send();app.send();
+    assert.deepEqual(ranges(app),[['4月21日',0,25600],['に、',25600,27200]]);
+    assert.deepEqual(app.captures[0].pcm,pcm);
+  }
+});
+
+test('句読点を含むIME変換と改行の後に届く語時刻も、F12時点の音声に反映される',()=>{
+  const app=desk();app.page.begin();app.page.add(new Int16Array(27200));
+  const reading='しがつにじゅういちにちに';
+  app.page.result(reading,0,1.7,false);
+  app.editor.setSelectionRange(0,reading.length);
+  app.editor.dispatchEvent(new Event('compositionstart'));
+  app.edit(0,reading.length,'4月21日に、');
+  app.editor.dispatchEvent(new Event('compositionend'));
+  app.edit(5,5,'\n');
+  app.page.result(reading,0,1.7,true,[['しがつ',0,.5],['にじゅういちにち',.5,1.6],['に',1.6,1.7]]);
+  app.send();app.send();
+  assert.deepEqual(ranges(app),[['4月21日',0,25600],['に、',25600,27200]]);
+});
+
 test('語時刻がない置換の中も順に分け、再編集と手入力だけの挿入を区別する',()=>{
   const app=desk();
   app.page.begin();app.page.add(new Int16Array(2*rate));
@@ -217,7 +248,7 @@ test('F12で送った「ほんじつは」はAzureが漢字に直しても戻ら
   app.send();
   const first=['ほんじつは',0,9600];
   assert.deepEqual(ranges(app),[first]);
-  app.page.result('本日は',0,.85,false);
+  app.page.result('本日は',0,.6,false);
   assert.equal(app.editor.value,'');
   app.page.result('本日は開会します',0,1.5,false);
   assert.equal(app.editor.value,'開会します');
@@ -289,7 +320,7 @@ test('「きょう」の送信位置と確定語「今日」の末尾が一致�
     app.page.result('きょう',0,.45,false);app.send();
     if(revisedInterim){
       app.page.result('今日は晴れ',0,1.02,false,[['今日は晴れ',0,1.02]]);
-      assert.equal(app.editor.value,'');
+      assert.ok(app.editor.value.endsWith('は晴れ'),app.editor.value);
     }
     app.page.result('今日は晴れです。',0,1.8,true,[
       ['今日',0,.45],['は',.45,.63],['晴れ',.63,1.15],['です',1.15,1.8],
@@ -300,7 +331,7 @@ test('「きょう」の送信位置と確定語「今日」の末尾が一致�
   }
 });
 
-test('語の時刻が欠ける・ずれる・語の途中にあたる確定結果からは、続きの位置を推測しない',()=>{
+test('確定語の時刻が欠ける・ずれる・語中にあたる場合も、手掛かりのない続きは失われず送れる',()=>{
   for(const words of [
     [],
     [['今日',0,.60],['は',.60,.74],['晴れ',.74,1.15],['です',1.15,1.8]],
@@ -311,9 +342,10 @@ test('語の時刻が欠ける・ずれる・語の途中にあたる確定結�
     app.page.begin();app.page.add(new Int16Array(2*rate));
     app.page.result('きょう',0,.45,false);app.send();
     app.page.result('今日は晴れです。',0,1.8,true,words);
-    assert.equal(app.editor.value,'');
+    const draft=app.editor.value.trimEnd();
+    assert.ok(draft.endsWith('は晴れです。'),draft);
     app.send();
-    assert.deepEqual(ranges(app),[['きょう',0,7200]]);
+    assert.deepEqual(ranges(app),[['きょう',0,7200],[draft,7200,28800]]);
   }
 });
 
@@ -361,14 +393,24 @@ test('保存されていた確定待ち設定は即時編集できる新版で�
   assert.deepEqual(ranges(migrated),[['すぐに送信',0,8000]]);
 });
 
-test('確定原文から選んだ続きは後から来た認識より先に入り、元の未割当音声と一緒に一度だけ送れる',()=>{
-  const app=desk();
+function issueConflictingFinal(app){
   app.page.begin();app.page.add(new Int16Array(3*rate));
   app.page.result('きょう',0,.45,false);app.send();
+  app.page.result('きょう挨拶',0,.9,false);
+  assert.equal(app.editor.value,'挨拶');
+  app.edit(0,2,'冒頭発言');
   app.page.result('今日は晴れです。',0,1.8,true);
-  assert.equal(app.editor.value,'');
+  assert.ok(app.editor.value.includes('冒頭発言'));
+  assert.ok(!app.editor.value.includes('挨拶'));
+  assert.equal(app.get('unmatched-text').value,'今日は晴れです。');
+}
+
+test('手修正と矛盾した確定原文から選んだ続きは、後から届いた発話より先に音声と一緒に戻せる',()=>{
+  const app=desk();
+  issueConflictingFinal(app);
   const field=app.get('unmatched-text');
-  assert.equal(field.value,'今日は晴れです。');
+  // The desk chooses to replace its own working text with the recovered continuation.
+  app.edit(0,app.editor.value.length,'');
   app.page.result('次の議案',1.8,2.4,false);
   field.setSelectionRange(2,field.value.length);
   field.dispatchEvent(new Event('select'));
@@ -383,10 +425,10 @@ test('確定原文から選んだ続きは後から来た認識より先に入�
 
 test('後続をF12で送った後も曖昧だった確定原文を確認でき、過去の音を再割り当てしない',()=>{
   const app=desk();
-  app.page.begin();app.page.add(new Int16Array(3*rate));
-  app.page.result('きょう',0,.45,false);app.send();
-  app.page.result('今日は晴れです。',0,1.8,true);
+  issueConflictingFinal(app);
+  app.send();
   app.page.result('次',1.8,2.4,true);app.send();
+  const published=ranges(app);
   const field=app.get('unmatched-text');
   assert.equal(field.value,'今日は晴れです。');
   field.setSelectionRange(2,field.value.length);
@@ -394,7 +436,8 @@ test('後続をF12で送った後も曖昧だった確定原文を確認でき�
   assert.equal(app.get('unmatched-restore').disabled,true);
   app.get('unmatched-restore').click();
   assert.equal(app.editor.value,'');
-  assert.equal(app.boxes.length,2);
+  assert.deepEqual(ranges(app),published);
+  assert.equal(app.boxes.at(-1).text,'次');
   app.get('unmatched-done').click();
   assert.equal(app.get('unmatched-finals').hidden,true);
 });
@@ -502,9 +545,10 @@ test('別表記に縮んだ途中認識が段階的に伸びても、送信済�
   ]){
     const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
     app.page.result(sent,0,1,false);app.send();
-    app.page.result(rewrite,0,1.1,false);
+    // These revisions still describe the same submitted audio.
+    app.page.result(rewrite,0,1,false);
     for(let i=1;i<=ending.length;i++){
-      app.page.result(rewrite+ending.slice(0,i),0,1.1+.05*i,false);
+      app.page.result(rewrite+ending.slice(0,i),0,1,false);
       assert.equal(app.editor.value,'',rewrite+ending.slice(0,i));
     }
     app.page.result(rewrite+ending+tail,0,1.7,false);
@@ -528,7 +572,7 @@ test('短縮で表記が変わった後に元の送信済み文字列が戻れ�
   assert.deepEqual(app.boxes.map(box=>box.text),['本日の議案','について']);
 });
 
-test('F12と近接する確定語末が一つなら続きを戻し、二つあれば自動では選ばない',()=>{
+test('F12と近接する確定語末が一つなら続きを絞れ、二つあっても新しい発言は送れる',()=>{
   for(const [start,wordEnd] of [[0,.451],[0,.44],[0,.47],[.01,.45]]){
     const app=desk();app.page.begin();app.page.add(new Int16Array(2*rate));
     app.page.result('きょう',0,.45,false);app.send();
@@ -543,7 +587,9 @@ test('F12と近接する確定語末が一つなら続きを戻し、二つあ�
   ambiguous.page.result('今日は晴れです。',0,1.8,true,[
     ['今日',0,.44],['は',.44,.465],['晴れ',.47,1.24],['です',1.24,1.8],
   ]);
-  assert.equal(ambiguous.editor.value,'');
+  const draft=ambiguous.editor.value.trimEnd();
+  assert.ok(draft.endsWith('晴れです。'),draft);
+  ambiguous.send();assert.equal(ambiguous.boxes.at(-1).text,draft);
 });
 
 test('別表記の末尾が同じでも、確定語の時刻が示す実際の繰り返しは残す',()=>{
@@ -566,7 +612,7 @@ test('表記が切り替わっても、新たな語の先頭が送信済み語�
   ]){
     const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
     app.page.result(sent,0,1,false);app.send();
-    app.page.result(rewritten,0,1.01,false);
+    app.page.result(rewritten,0,1,false);
     assert.equal(app.editor.value,'');
     app.page.result(rewritten+newWords,0,2.5,false);
     assert.equal(app.editor.value,newWords);app.send();
@@ -575,22 +621,220 @@ test('表記が切り替わっても、新たな語の先頭が送信済み語�
   }
 });
 
-test('短い読みが数回に分かれて伸びても先頭を戻さず、手掛かりを欠く長い確定原文を保持する',()=>{
+test('短い読みが数回に分かれて伸びても、続きは確定後も途中でも通常欄で送れる',()=>{
   const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
   app.page.result('本日の議案',0,1,false);app.send();
   for(const [text,finish] of [['ほん',1.05],['ほんじつ',1.12],['ほんじつの',1.21],['ほんじつのぎあん',1.3]]){
-    app.page.result(text,0,finish,false);assert.equal(app.editor.value,'',text);
+    app.page.result(text,0,finish,false);
   }
   const final='ほんじつのぎあんについてせつめいします。';
   app.page.result(final,0,2.6,true);
-  assert.equal(app.editor.value,'');
-  assert.equal(app.get('unmatched-text').value,final);
-  assert.equal(app.get('unmatched-finals').hidden,false);
+  const draft=app.editor.value.trimEnd();
+  assert.ok(draft.endsWith('についてせつめいします。'),draft);
+  app.send();assert.deepEqual(app.boxes.map(box=>box.text),['本日の議案',draft]);
   const second=desk();second.page.begin();second.page.add(new Int16Array(3*rate));
   second.page.result('本日の議案',0,1,false);second.send();
   for(const [text,finish] of [['ほん',1.05],['ほんじつ',1.12],['ほんじつの',1.21],['ほんじつの議案',1.3]]){
-    second.page.result(text,0,finish,false);assert.equal(second.editor.value,'',text);
+    second.page.result(text,0,finish,false);
   }
   second.page.result('ほんじつの議案について',0,1.7,false);
-  assert.equal(second.editor.value,'について');
+  const partial=second.editor.value;
+  assert.ok(partial.endsWith('について'),partial);
+  second.send();assert.deepEqual(second.boxes.map(box=>box.text),['本日の議案',partial]);
+});
+
+test('「知事」を送った後、かなに変わった途中認識の続きと本当に繰り返した「知事」をF12で送れる',()=>{
+  for(const continuation of ['と会談しました','知事の判断です']){
+    const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+    app.page.result('知事',0,1,false);app.send();
+    app.page.result('ちじ',0,1.01,false);
+    const start=continuation==='と会談しました'?'と':'知事の';
+    app.page.result('ちじ'+start,0,1.35,false);
+    assert.ok(app.editor.value.endsWith(start),app.editor.value);
+    app.page.result('ちじ'+continuation,0,2.8,false);
+    const draft=app.editor.value;
+    assert.ok(draft.endsWith(continuation),draft);
+    app.send();
+    assert.deepEqual(app.boxes.map(box=>box.text),['知事',draft]);
+    assert.equal(app.boxes[1].audioRange.start,rate);
+    assert.ok(app.boxes[1].audioRange.end>rate);
+  }
+});
+
+test('別表記の途中認識が送信位置を30ミリ秒越えたとき、時刻が近いだけで新しい助詞を隠さない',()=>{
+  const app=desk();app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('知事',0,1,false);app.send();
+  app.page.result('ちじと',0,1.03,false);
+  const visible=app.editor.value;
+  assert.ok(visible.endsWith('と'),visible);
+  app.send();
+  assert.deepEqual(app.boxes.map(box=>box.text),['知事',visible]);
+});
+
+test('F12後の一文字の入力・取り消しや改行・手入力原稿を保ちながら、新しい途中認識を送れる',()=>{
+  for(const manual of ['','\n','予定稿：']){
+    const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+    app.page.result('知事',0,1,false);app.send();
+    app.edit(0,0,'仮');
+    // Backspace from a collapsed caret, as when cancelling a one-character draft.
+    app.editor.setSelectionRange(1,1);app.editor.onbeforeinput();
+    app.editor.setRangeText('',0,1);app.editor.setSelectionRange(0,0);app.editor.oninput();
+    if(manual)app.edit(0,0,manual);
+    app.page.result('知事',0,1.02,false);
+    assert.equal(app.editor.value,manual);
+    app.page.result('ちじ',0,1.06,false);
+    app.page.result('ちじと会談しました',0,2.2,false);
+    assert.ok(app.editor.value.startsWith(manual),JSON.stringify(app.editor.value));
+    assert.ok(app.editor.value.endsWith('と会談しました'),app.editor.value);
+    const expected=app.editor.value.trimStart();
+    app.send();
+    assert.deepEqual(app.boxes.map(box=>box.text),['知事',expected]);
+  }
+});
+
+test('早期送信後にデスクが引用の誤字を直しても、同じ語の実際の再発言を送れる',()=>{
+  const app=desk();app.page.begin();app.page.add(new Int16Array(4*rate));
+  app.page.result('知事',0,.8,false);app.send();
+  app.page.result('知事は「辞意」と',0,1.8,false);
+  assert.equal(app.editor.value,'は「辞意」と');
+  app.edit(2,4,'自衛');
+  app.page.result('知事は「辞意」と知事に伝えた',0,2.8,false);
+  assert.equal(app.editor.value,'は「自衛」と知事に伝えた');
+  app.send();
+  assert.deepEqual(app.boxes.map(box=>box.text),['知事','は「自衛」と知事に伝えた']);
+  app.page.result('知事は「辞意」と知事に伝えた。',0,3,true);
+  app.send();
+  assert.equal(app.boxes.length,2);
+});
+
+test('別の録音区間では、前の箱と同じ語の最初の一文字から再び送れる',()=>{
+  const app=desk();app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('知事',0,.75,false);app.send();
+  app.page.result('知',.76,1,false);
+  assert.equal(app.editor.value,'知');
+  app.page.result('知事',.76,1.28,true,[['知事',.76,1.28]]);
+  assert.equal(app.editor.value,'知事\n');app.send();
+  assert.deepEqual(ranges(app),[['知事',0,12000],['知事',12000,20480]]);
+});
+
+test('先頭行のF12後に途中認識が巻き戻っても、すでに表示中の次の行をその場で送れる',()=>{
+  for(const [left,right,revised] of [
+    ['閉会の挨拶','挨拶は','へいかいのあいさつ'],
+    ['知事','と','ちじ'],
+    ['知事','と会談','ちじ'],
+  ]){
+    for(const sendAt of ['元の先頭','別表記','続き','元の表記の続き']){
+      const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+      app.page.result(left+right,0,1.1,false);
+      app.edit(left.length,left.length,'\n');app.send();
+      assert.equal(app.editor.value,right);
+      app.page.result(left[0],0,1.13,false);
+      assert.ok(app.editor.value.includes(right),app.editor.value);
+      if(sendAt!=='元の先頭'){
+        app.page.result(revised,0,1.2,false);
+        assert.ok(app.editor.value.includes(right),app.editor.value);
+      }
+      if(sendAt==='続き'){
+        app.page.result(revised+right+'です',0,1.8,false);
+        assert.ok(app.editor.value.endsWith(right+'です'),app.editor.value);
+      }
+      if(sendAt==='元の表記の続き'){
+        app.page.result(left+right+'です',0,1.8,false);
+        assert.equal(app.editor.value,right+'です');
+      }
+      const visible=app.editor.value;app.send();
+      assert.deepEqual(app.boxes.map(box=>box.text),[left,visible]);
+      assert.equal(app.boxes[1].audioRange.start,app.boxes[0].audioRange.end);
+      assert.ok(app.boxes[1].audioRange.end>app.boxes[1].audioRange.start);
+    }
+  }
+});
+
+test('未送信の次の行がある状態で別の音声区間が始まっても、前の行と新しい第一声を順に送れる',()=>{
+  for(const manual of [false,true]){
+    const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+    app.page.result('知事と会談',0,1.1,false);
+    app.edit(2,2,'\n');app.send();
+    if(manual)app.edit(1,3,'会見');
+    const line=manual?'と会見':'と会談';
+    app.page.result('知',1.2,1.4,false);
+    assert.equal(app.editor.value.replaceAll('\n',''),line+'知');
+    app.page.result('知事です',1.2,2,false);
+    assert.equal(app.editor.value.replaceAll('\n',''),line+'知事です');
+    app.send();app.send();
+    assert.equal(app.boxes[0].text,'知事');
+    assert.equal(app.boxes.slice(1).map(box=>box.text).join(''),line+'知事です');
+    for(let i=1;i<app.boxes.length;i++){
+      assert.equal(app.boxes[i].audioRange.start,app.boxes[i-1].audioRange.end);
+    }
+  }
+});
+
+test('表記が変わって2回F12を押した発話は、元の表記で確定しても既送原稿を再送せず、新しい続きは残す',()=>{
+  for(const [intermediate,extra] of [[false,''],[true,''],[false,'続きです'],[true,'、本日の議案について']]){
+    const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+    app.page.result('本日の議案',0,1,false);app.send();
+    if(intermediate)app.page.result('ほんじつ',0,1.1,false);
+    app.page.result('ほんじつの議案について',0,1.7,false);
+    const secondText=app.editor.value;
+    assert.ok(secondText.endsWith('について'),secondText);app.send();
+    const previous=ranges(app);
+    assert.deepEqual(app.boxes.map(box=>box.text),['本日の議案',secondText]);
+    const words=[['本日',0,.4],['の',.4,.51],['議案',.51,1],['について',1,1.8]];
+    if(extra)words.push([extra.replace(/^、/u,''),1.8,2.5]);
+    app.page.result('本日の議案について'+extra+'。',0,extra?2.5:1.8,true,words);
+    assert.equal(app.editor.value,extra?extra+'。\n':'');
+    app.send();
+    assert.deepEqual(ranges(app).slice(0,2),previous);
+    assert.deepEqual(app.boxes.slice(2).map(box=>box.text),extra?[extra+'。']:[]);
+  }
+});
+
+test('2箱目のF12後、語時刻がなく別表記が同じ語で終わるだけなら、再発話の可能性を残す',()=>{
+  const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+  app.page.result('本日の議案',0,1,false);app.send();
+  app.page.result('ほんじつの議案について',0,1.7,false);app.send();
+  app.page.result('本日の議案について。',0,2.2,true);
+  assert.equal(app.editor.value,'について。\n');app.send();
+  assert.equal(app.boxes[2].text,'について。');
+  assert.deepEqual([app.boxes[2].audioRange.start,app.boxes[2].audioRange.end],[27200,35200]);
+});
+
+test('途中の語の直後へ打ち足した読点と続きが、どちらも一度だけ残る',()=>{
+  const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+  app.page.result('知事',0,.75,false);app.send();
+  app.page.result('知事と',0,.85,false);app.edit(1,1,'、');
+  app.page.result('知事と会談します',0,1.6,false);
+  assert.equal(app.editor.value,'と、会談します');
+});
+
+test('既送信の末尾が特定できても、手修正と矛盾するAzureの確定原文は回収できる',()=>{
+  const timed=[['今日',0,.451],['は',.451,.58],['晴れ',.58,1.28],['です',1.28,1.8]];
+  for(const [final,words] of [['今日は晴れです。',timed],['きょうは晴れです。',[]]]){
+    for(const interim of [false,true]){
+      const app=desk();app.page.begin();app.page.add(new Int16Array(2*rate));
+      app.page.result('きょう',0,.45,false);app.send();
+      app.page.result('きょう挨拶',0,.90,false);app.edit(0,2,'冒頭発言');
+      if(interim)app.page.result(final.slice(0,-1),0,1.75,false);
+      app.page.result(final,0,1.8,true,words);
+      assert.ok(app.editor.value.includes('冒頭発言'));
+      assert.ok(app.editor.value.includes('は晴れです') || app.get('unmatched-text').value===final);
+      assert.deepEqual(ranges(app),[['きょう',0,7200]]);
+    }
+  }
+});
+
+test('デスクが直して送った人名は、発話の後の位置で引用されたら同じ表記も読みも取り除かない',()=>{
+  for(const quoted of ['佐藤','さとう']){
+    const app=desk();app.page.begin();app.page.add(new Int16Array(3*rate));
+    app.page.result('さとう',0,.7,false);
+    app.edit(0,3,'佐藤');app.send();
+    const continuation='と申します。「'+quoted+'」です';
+    app.page.result('さとう'+continuation,0,2.4,false);
+    assert.equal(app.editor.value,continuation);
+    app.send();
+    assert.deepEqual(app.boxes.map(box=>box.text),['佐藤',continuation]);
+    app.page.result('さとう'+continuation+'。',0,2.6,true);
+    app.send();assert.equal(app.boxes.length,2);
+  }
 });
