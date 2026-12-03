@@ -965,6 +965,7 @@ $('start').onclick=async()=>{
   SpeechSDK.Recognizer.enableTelemetry(false);
   const config=SpeechSDK.SpeechConfig.fromSubscription(key,region);
   config.speechRecognitionLanguage='ja-JP';config.outputFormat=SpeechSDK.OutputFormat.Detailed;
+  config.setProperty(SpeechSDK.PropertyId.Speech_SegmentationSilenceTimeoutMs,'350');
   config.requestWordLevelTimestamps();
   push=SpeechSDK.AudioInputStream.createPushStream(SpeechSDK.AudioStreamFormat.getWaveFormatPCM(rate,16,1));
   recognizer=new SpeechSDK.SpeechRecognizer(config,SpeechSDK.AudioConfig.fromStreamInput(push));
