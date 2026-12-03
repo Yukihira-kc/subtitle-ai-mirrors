@@ -24,7 +24,8 @@ window.ReviewerBoxes = {
     const acquired = get('ai-acquired');
     const autoplay = get('ai-auto-play');
     const autoplayKey = connection.storageKey('reviewer-autoplay-on-take');
-    try { autoplay.checked = localStorage.getItem(autoplayKey)==='true'; } catch (_) {}
+    autoplay.checked = true;
+    try { autoplay.checked = localStorage.getItem(autoplayKey)!=='false'; } catch (_) {}
     autoplay.onchange = () => {
       try { localStorage.setItem(autoplayKey,String(autoplay.checked)); } catch (_) {}
     };
@@ -51,7 +52,6 @@ window.ReviewerBoxes = {
     function startBuffer(current, buffer, when) {
       const source = context.createBufferSource();
       source.buffer = buffer;
-      source.playbackRate.value = current.speed;
       source.connect(context.destination);
       current.sources.add(source);
       const ended = new Promise(resolve => {
@@ -90,27 +90,64 @@ window.ReviewerBoxes = {
         if (bytes.byteLength !== Number(range[2])-position+1 || bytes.byteLength <= headerBytes ||
             (bytes.byteLength-headerBytes)%2) throw new Error('Incomplete recording');
         const samples = (bytes.byteLength-headerBytes)/2;
-        const buffer = context.createBuffer(1,samples,16000);
-        const channel = buffer.getChannelData(0);
+        let channel = new Float32Array(samples);
         for (let i=0;i<samples;i++) channel[i] = bytes.getInt16(headerBytes+2*i,true)/32768;
-        const start = Math.max(context.currentTime,nextStart);
-        scheduled.push(startBuffer(current,buffer,start));
-        nextStart = start+buffer.duration/current.speed;
         position += bytes.byteLength;
+        if (current.tempo) channel = current.tempo.push(channel,position === length);
+        if (channel.length) {
+          const buffer = context.createBuffer(1,channel.length,16000);
+          buffer.copyToChannel(channel,0);
+          const start = Math.max(context.currentTime,nextStart);
+          scheduled.push(startBuffer(current,buffer,start));
+          nextStart = start+buffer.duration;
+        }
         if (scheduled.length >= 3) await scheduled.shift();
         if (active !== current) return;
       } while (position < length);
       await Promise.all(scheduled);
     }
 
-    async function playClip(card,{toggle=true,raw=false,speed=1,withContext=false}={}) {
-      const toggleOff = toggle && active?.card === card && active.raw === raw;
+    // A legacy clip is already downloaded in full. Firefox's media element
+    // can preserve pitch natively for it, with no additional HTTP request.
+    async function playLegacy(response,current,fast) {
+      const blob = await response.blob();
+      if (active !== current) return;
+      const url = URL.createObjectURL(blob);
+      const media = new Audio();
+      const signal = current.controller.signal;
+      let abort;
+      try {
+        media.src = url;
+        media.preservesPitch = true;
+        media.playbackRate = fast ? 1.5 : 1;
+        const ended = new Promise((resolve,reject) => {
+          abort = () => {media.pause();resolve();};
+          signal.addEventListener('abort',abort,{once:true});
+          media.onended = resolve;
+          media.onerror = () => reject(new Error('Clip unavailable'));
+        });
+        current.button.textContent = '再生停止';
+        await Promise.all([media.play(),ended]);
+      } finally {
+        signal.removeEventListener('abort',abort);
+        media.onended = media.onerror = null;
+        media.removeAttribute('src');
+        media.load();
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    async function playClip(card,kind='normal',toggle=true) {
+      const normal = kind==='normal';
+      const toggleOff = toggle && active?.card===card && active.kind===kind;
       stopAudio();
-      if (toggleOff || !(raw ? card.box.rawAudio : card.box.audio)) return;
-      const {id, version} = card.box;
-      const button = raw ? card.rawPlay : card.play;
-      const contextual = withContext && !raw && card.box.rawAudio;
-      const current = {card,raw,speed,withContext:contextual,button,label:button.textContent,
+      const {id,version,audio,rawAudio} = card.box;
+      if (toggleOff || !(normal ? audio : audio || rawAudio)) return;
+      const button = normal ? card.play : card.contextPlay;
+      const contextual = !normal && audio && rawAudio;
+      const raw = !normal && !audio && rawAudio;
+      const current = {card,kind,withContext:contextual,button,label:button.textContent,
+        tempo:normal && rawAudio ? new ReviewerSpeechTempo(16000) : null,
         sources:new Set(),controller:new AbortController()};
       active = current;
       button.textContent = '読込中・停止';
@@ -130,9 +167,7 @@ window.ReviewerBoxes = {
         } else {
           const response = await fetch(url,options);
           if (!response.ok) throw new Error('Clip unavailable');
-          const buffer = await context.decodeAudioData(await response.arrayBuffer());
-          if (active !== current) return;
-          await startBuffer(current,buffer,0);
+          await playLegacy(response,current,normal);
         }
         if (active === current) stopAudio();
       } catch (_) {
@@ -153,16 +188,15 @@ window.ReviewerBoxes = {
       const state = document.createElement('span');
       const play = document.createElement('button');
       play.type = 'button';
-      play.textContent = '原音再生';
-      play.title = '箱 '+id+'の原音を再生・停止';
+      play.textContent = '通常再生';
+      play.title = '箱 '+id+'の音声を1.5倍速で再生・停止';
       play.setAttribute('aria-pressed','false');
-      const rawPlay = document.createElement('button');
-      rawPlay.type = 'button';
-      rawPlay.textContent = '原音を頭から';
-      rawPlay.title = '箱 '+id+'の無音を含む原音全体を再生・停止';
-      rawPlay.setAttribute('aria-pressed','false');
-      rawPlay.hidden = true;
-      top.append(number,state,play,rawPlay);
+      const contextPlay = document.createElement('button');
+      contextPlay.type = 'button';
+      contextPlay.textContent = '前後含め聞き直し';
+      contextPlay.setAttribute('aria-pressed','false');
+      contextPlay.hidden = true;
+      top.append(number,state,play,contextPlay);
       const text = document.createElement('p');
       text.className = 'ai-review-text';
       const note = document.createElement('p');
@@ -171,13 +205,13 @@ window.ReviewerBoxes = {
       feedback.className = 'ai-review-note';
       feedback.setAttribute('role','status');
       row.append(top,text,note,feedback);
-      const card = {row,top,state,play,rawPlay,text,note,feedback};
+      const card = {row,top,state,play,contextPlay,text,note,feedback};
       // Keep F12 available when a reviewer clicks replay while editing.
-      for (const button of [play,rawPlay]) button.addEventListener('mousedown',event => {
+      for (const button of [play,contextPlay]) button.addEventListener('mousedown',event => {
         if (event.button===0 && document.activeElement===editor) event.preventDefault();
       });
       play.addEventListener('click',() => playClip(card));
-      rawPlay.addEventListener('click',() => playClip(card,{raw:true}));
+      contextPlay.addEventListener('click',() => playClip(card,'context'));
       return card;
     }
 
@@ -193,7 +227,7 @@ window.ReviewerBoxes = {
           ? Array.from(list.children).find(row => Number(row.dataset.boxId) > box.id) : null;
         list.insertBefore(card.row,next||null);
       }
-      if (active?.card===card && (card.box.version!==box.version || !(active.raw ? box.rawAudio : box.audio))) stopAudio();
+      if (active?.card===card && (card.box.version!==box.version || !(active.kind==='normal' ? box.audio : box.audio || box.rawAudio))) stopAudio();
       card.box = box;
       const released = box.delivered === true;
       const final = box.aiStatus === 'ready' || box.aiStatus === 'audio-only';
@@ -205,16 +239,22 @@ window.ReviewerBoxes = {
       card.state.textContent = state;
       card.text.textContent = released && box.aiStatus === 'ready' ? box.text || '' : '';
       const notes = [];
-      if (box.skipReason==='silence') notes.push('無音を含む録音は「原音を頭から」で確認できます。');
+      if (box.skipReason==='silence') notes.push('「無音を含む原音を再生」で、この箱の録音全体を確認できます。');
       if (box.skipReason==='no-audio') notes.push('この箱に新しく割り当てる録音はありません。デスクの原稿を確認してください。');
       if (box.skipReason==='too-long') notes.push('Geminiに渡せる長さを超えています。音声を聞いて校閲してください。');
       if (released && box.aiStatus === 'audio-only' && !box.skipReason) notes.push('原音を聞いて、必要な字幕を編集欄に入力してください。');
       if (box.approx && box.audio) notes.push('原音には前後の発話を含む場合があります。');
       card.note.textContent = notes.join(' ');
-      if (active?.button !== card.play) card.play.textContent = box.rawAudio ? '通常再生' : '原音再生';
       card.play.disabled = !released || !box.audio;
-      card.rawPlay.hidden = !box.rawAudio;
-      card.rawPlay.disabled = !released;
+      const contextual = box.audio && box.rawAudio;
+      if (active?.button !== card.contextPlay) {
+        card.contextPlay.textContent = contextual ? '前後含め聞き直し' :
+          box.audio ? '等倍で聞き直し' : '無音を含む原音を再生';
+      }
+      card.contextPlay.title = contextual ? 'この箱の前後最大0.5秒を含めて等倍で再生' :
+        box.audio ? '前後の録音がないため、この箱の音声だけを等倍で再生' : 'この箱の録音全体を等倍で再生';
+      card.contextPlay.hidden = !box.rawAudio && !box.audio;
+      card.contextPlay.disabled = !released;
       empty.hidden = true;
       if (followTail) list.scrollTop = list.scrollHeight;
       if (!fromSnapshot && lastId && tailSpace) positionWorkingBox(false);
@@ -291,7 +331,7 @@ window.ReviewerBoxes = {
     }
 
     function replay() {
-      if (enabled && !replayButton.disabled) playClip(cards.get(lastId),{toggle:false,withContext:true});
+      if (enabled && !replayButton.disabled) playClip(cards.get(lastId),'context',false);
     }
 
     function takeNext() {
@@ -333,7 +373,7 @@ window.ReviewerBoxes = {
             selection.removeAllRanges();
             selection.addRange(range);
           }
-          if (request.autoplay && result.box.audio) playClip(cards.get(lastId),{speed:1.5});
+          if (request.autoplay && result.box.audio) playClip(cards.get(lastId),'normal',false);
         } else acquired.textContent = result?.error || '取得できませんでした。';
         refreshControls();
       }

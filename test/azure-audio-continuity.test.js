@@ -61,11 +61,12 @@ function desk(mode='complete-ai', capability=true, savedVersion) {
   const page=vm.runInContext(`({
     begin(){ currentRun={start:total,engine:'F0'};startCaptureRun(currentRun); },
     add(block){captureBlock(currentRun,block);},
-    result(text,start,end,final,words=[]){
-      const Words=words.map(([Word,begin,finish])=>({
+    result(text,start,end,final,words=[],displayWords=[]){
+      const timed=entries=>entries.map(([Word,begin,finish])=>({
         Word,Offset:Math.round(begin*1e7),Duration:Math.round((finish-begin)*1e7)
       }));
-      receive({text,offset:Math.round(start*1e7),duration:Math.round((end-start)*1e7),json:JSON.stringify({NBest:[{Words}]})},
+      const detail={Words:timed(words),DisplayWords:timed(displayWords)};
+      receive({text,offset:Math.round(start*1e7),duration:Math.round((end-start)*1e7),json:JSON.stringify({NBest:[detail]})},
         final,currentRun.start/rate,'F0');
     }, stop, stopWithLateFinal(text){
       const base=currentRun.start/rate;
@@ -129,6 +130,35 @@ test('確定後もデスクが語の途中で改行し、決めた箱を一つ�
   assert.deepEqual(ranges(app),[['開',0,8000],['会します。',8000,22400]]);
   app.edit(0,0,'手入力');app.send();
   assert.deepEqual(ranges(app).at(-1),['手入力',22400,22400]);
+});
+
+test('同じAzure結果のもう一方の語時刻が表示語を一意に補う場合だけ、F12でその語末を使う',()=>{
+  const words=[['開会',0,.30],['は',.30,.50],['えーあい',.53,.95],['講演',1.25,1.60],['です',1.60,2]];
+  for(const [text,display,expected] of [
+    ['開会はＡＩ講演です',[['ＡＩ',.53,.95]],.95],
+    ['開会はＡＩ講演です',[['ＡＩ',.53,1.4]],1.25], // conflicting with 講演
+    ['開会はＡＩＡＩ講演です',[['ＡＩ',.53,.95]],.875], // cannot identify which ＡＩ
+  ]){
+    for(const [final,lexical,shown] of [[false,words,display],[true,words,display],[true,display,words]]){
+      const app=desk();app.page.begin();app.page.add(new Int16Array(2*rate));
+      app.page.result(text,0,2,final,lexical,shown);
+      app.edit(5,5,'\n');app.send();app.send();
+      assert.deepEqual(ranges(app),[[text.slice(0,5),0,expected*rate],[text.slice(5),expected*rate,2*rate]]);
+    }
+  }
+});
+
+test('閉じかぎ括弧に語時刻がない場合もデスクが選んだ発音済みの語末で切り、残りの録音を次の箱に渡す',()=>{
+  for(const [text,split] of [['「開会」続いて',4],['（開会）続いて',4],['『開会』。続いて',5]]){
+    const app=desk();app.page.begin();app.page.add(new Int16Array(2*rate));
+    app.page.result(text,0,2,true,[['開会',.15,.65],['続いて',1.2,2]]);
+    app.edit(split,split,'\n');app.send();app.send();
+    assert.deepEqual(ranges(app),[[text.slice(0,split),0,10400],[text.slice(split),10400,32000]]);
+  }
+  const app=desk();app.page.begin();app.page.add(new Int16Array(2*rate));
+  app.page.result('「開会」。続いて',0,2,true,[['開会',.15,.65],['」',.8,.9],['続いて',1.2,2]]);
+  app.edit(5,5,'\n');app.send();app.send();
+  assert.deepEqual(ranges(app),[['「開会」。',0,14400],['続いて',14400,32000]]);
 });
 
 test('確定語の後の句点でF12を押しても語の終了時刻を維持し、残りの原音は次の箱に入る',()=>{

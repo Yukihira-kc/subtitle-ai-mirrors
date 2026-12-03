@@ -3,7 +3,6 @@ let settings={columns:15,mode:'page',keyColor:'#00ff00',fontSize:32,lineCount:2,
 let throughMode=false;
 const sendAllOnF12=$('send-all-on-f12');
 let sendAllAvailable=false;
-sendAllOnF12.checked=false;
 const comparisonExport=$('comparison-log-export');
 let comparisonAvailable=false, comparisonAcquiredId=0, exportingComparison=false;
 const reviewDictionary=GeminiDictionary.create(socket);

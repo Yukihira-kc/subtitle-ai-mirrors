@@ -1,5 +1,5 @@
 <!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>字幕連係｜音声付き分配卓</title>
-<link rel="stylesheet" href="/desk.css?v=complete-ai-release">
+<link rel="stylesheet" href="/desk.css?v=azure-final-ink-1">
 <link rel="stylesheet" href="/gemini-dictionary.css?v=1">
 <body>
 <header>
@@ -58,7 +58,10 @@
     <article class="desk-pane" id="desk" aria-labelledby="draft-title">
       <h2 id="draft-title">未分配テキスト</h2>
       <p id="edit-help" class="pane-help">Enterで区切り、F12で先頭行を送ります。赤線は全角30文字の目安です。</p>
-      <textarea id="pool" aria-labelledby="draft-title" aria-describedby="edit-help" spellcheck="false"></textarea>
+      <div class="azure-pool-surface">
+        <textarea id="pool" aria-labelledby="draft-title" aria-describedby="edit-help" spellcheck="false"></textarea>
+        <div id="azure-final-ink" aria-hidden="true" hidden></div>
+      </div>
       <div class="send-row"><button type="button" id="cut" class="primary">先頭行を送る（F12）</button><span id="delivery" role="status"></span></div>
     </article>
     <section class="desk-pane" id="distributed" aria-labelledby="boxes-title">
@@ -73,9 +76,11 @@
 
 const $=id=>document.getElementById(id);
 
-</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=gemini-key-check-2"></script><script src="/speech-usage.js"></script><script>
+</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=gemini-key-check-2"></script><script src="/speech-usage.js"></script><script src="/azure-final-flash.js"></script><script>
 const editor=$('pool');
 let composing=false,confirmedValue='',marks=[],pending=[],editStart=0;
+const finalFlash=window.AzureFinalFlash && new window.AzureFinalFlash(editor,$('azure-final-ink'),()=>({marks,composing}));
+function drawAzureDesk(){draw();finalFlash?.refresh()}
 // Ambiguous final results stay available for this desk session. Only the desk
 // can choose a continuation, and only while its audio is still unassigned.
 const unmatchedFinals=[];
@@ -113,7 +118,7 @@ $('unmatched-restore').onclick=()=>{
  marks=item.times.slice(start,end).concat(null,marks);
  confirmedValue=editor.value;
  unmatchedFinals.shift();showUnmatchedFinal();$('unmatched-finals').open=false;
- editor.focus();editor.setSelectionRange(text.length,text.length);draw();
+ editor.focus();editor.setSelectionRange(text.length,text.length);drawAzureDesk();
 };
 function appendPending(){
  if(composing||!pending.length)return;
@@ -122,7 +127,7 @@ function appendPending(){
  editor.setRangeText(text,editor.value.length,editor.value.length,'preserve');
  editor.setSelectionRange(start,stop,direction);
  for(const item of pending)for(let i=0;i<item.text.length;i++)marks.push(item.range);
- pending=[];confirmedValue=editor.value;draw()
+ pending=[];confirmedValue=editor.value;drawAzureDesk()
 }
 const deskEditWords=typeof Intl.Segmenter==='function'?new Intl.Segmenter('ja',{granularity:'word'}):null;
 const pendingEditWords=new Set();
@@ -293,7 +298,7 @@ function syncEdit(){
  }
  if(continuityEnabled()){
   const insertion=remapEditedTiming(old.slice(a,b),value.slice(a,c),marks.slice(a,b),marks[a-1]);
-  marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw();return
+  marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;drawAzureDesk();return
  }
  const first=replaced[0],last=replaced.at(-1);
  const range=first===last ? first || null : {
@@ -302,12 +307,12 @@ function syncEdit(){
  };
  if(comparisonLogAvailable && range && range!==replaced[0])range.recognitionSources=recognitionSources(replaced);
  const insertion=Array.from({length:c-a},(_,i)=>value[a+i]==='\n'?null:range);
- marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;draw()
+ marks=marks.slice(0,a).concat(insertion,marks.slice(b));confirmedValue=value;drawAzureDesk()
 }
 editor.onbeforeinput=()=>{if(!composing)editStart=editor.selectionStart};
 editor.oninput=()=>{if(!composing){syncEdit();flushStoppedAudio()}};
-editor.addEventListener('compositionstart',()=>{editStart=editor.selectionStart;composing=true;draw()});
-editor.addEventListener('compositionend',()=>{composing=false;syncEdit();for(const args of deferred.splice(0))receive(...args);appendPending();flushStoppedAudio();draw()});
+editor.addEventListener('compositionstart',()=>{editStart=editor.selectionStart;composing=true;drawAzureDesk()});
+editor.addEventListener('compositionend',()=>{composing=false;syncEdit();for(const args of deferred.splice(0))receive(...args);appendPending();flushStoppedAudio();drawAzureDesk()});
 $('cut').onclick=()=>{
  if(composing)return;
  syncEdit();
@@ -317,9 +322,11 @@ $('cut').onclick=()=>{
  const ranges=marks.slice(offset,offset+text.length).filter(Boolean);
  const box={id:boxes.length+1,text,ranges,utterance,owner:null,sent:false};
  if(continuityEnabled()){
-  const last=marks[offset+text.trimEnd().length-1],spoken=text.replace(/[\s。！？、,.!?]+$/u,'');
-  const word=last?.atWordEnd && !last.deskEdited?last:spoken && marks[offset+spoken.length-1];
-  if(word?.atWordEnd && !word.deskEdited)box.wordEnd=word.finish;
+  for(let i=text.trimEnd().length-1;i>=0;i--){
+   const mark=marks[offset+i];
+   if(mark?.atWordEnd && !mark.deskEdited){box.wordEnd=mark.finish;break}
+   if(!/[\s。！？、,.!?\p{Pe}\p{Pf}]/u.test(text[i]))break;
+  }
  }
  boxes.push(box);
  if(!boxAudio(box)){boxes.pop();return;}
@@ -327,7 +334,7 @@ $('cut').onclick=()=>{
  protect(ranges);
  const a=Math.max(0,editor.selectionStart-length),b=Math.max(0,editor.selectionEnd-length);
  editor.setRangeText('',0,length,'start');editor.setSelectionRange(a,b);
- marks.splice(0,length);confirmedValue=editor.value;flushStoppedAudio();draw();editor.focus();
+ marks.splice(0,length);confirmedValue=editor.value;flushStoppedAudio();drawAzureDesk();editor.focus();
  if(unmatchedFinals.length){unmatchedFinals.at(-1).times=null;showUnmatchedFinal()}
 };
 let rate=16000,pcm=[],total=0;
@@ -729,12 +736,35 @@ function finalContinuationIndex(text,times,start,sent){
  }
  return null;
 }
+// Keep the existing preferred word times. The other Azure representation may
+// identify a whole display word missing between two of those times.
+function combineWordTimings(text,lexical,display,start,stop){
+ const coverage=words=>words.reduce((sum,w)=>sum+w.length,0);
+ const [primary,other]=coverage(display)>=coverage(lexical)?[display,lexical]:[lexical,display];
+ const result=primary.slice();
+ const separators=/^[\s。、,.!?！？「」『』（）()]*$/u;
+ let next=0;
+ for(const word of other){
+  while(next<primary.length && primary[next].index+primary[next].length<=word.index)next++;
+  const left=primary[next-1],right=primary[next];
+  const from=left?left.index+left.length:0,to=right?right.index:text.length;
+  const end=word.index+word.length;
+  const firstSample=Math.round(word.begin*rate),endSample=Math.round((word.begin+word.duration)*rate);
+  if(word.index<from || end>to || endSample<=firstSample ||
+     firstSample<Math.round((left?left.begin+left.duration:start)*rate) ||
+     endSample>Math.round((right?right.begin:stop)*rate))continue;
+  if(!/[\p{L}\p{N}]/u.test(text.slice(word.index,end)) ||
+     !separators.test(text.slice(from,word.index)) || !separators.test(text.slice(end,to)))continue;
+  result.push(word);
+ }
+ return result;
+}
 function receive(result,final,base=0,engine=selectedTier){
  if(composing){deferred.push([result,final,base,engine]);return}
  if(!result){
   // A stopped run can end on an interim hypothesis. Keep its text and timing references.
   if(hypothesis && editor.value && !editor.value.endsWith('\n'))pending.push({text:'\n',range:null});
-  azureSource=null;hypothesis='';refs=[];locked=0;sentPrefix=null;utterance++;appendPending();draw();return
+  azureSource=null;hypothesis='';refs=[];locked=0;sentPrefix=null;utterance++;appendPending();drawAzureDesk();return
  }
  const text=result.text||'';
  if(!text&&!final)return;
@@ -771,7 +801,7 @@ function receive(result,final,base=0,engine=selectedTier){
   marks.length=tail;confirmedValue=editor.value;
   refs.length=locked;hypothesis=hypothesis.slice(0,locked);
   hypothesisFinish=NaN;
-  draw();return;
+  drawAzureDesk();return;
  }
  let prefix=0,suffix=0;
  while(prefix<Math.min(text.length,hypothesis.length)&&text[prefix]===hypothesis[prefix])prefix++;
@@ -793,18 +823,22 @@ function receive(result,final,base=0,engine=selectedTier){
    if(typeof label!=='string'||!label)continue;
    const pos=text.indexOf(label,cursor),t=base+ticks(w.Offset),duration=ticks(w.Duration);
    if(pos<0||!Number.isFinite(t)||!Number.isFinite(duration)||duration<=0||t<previous-1/rate||t+duration>stop+1/rate)continue;
-   for(let n=0;n<label.length;n++)found.push({index:pos+n,begin:t+duration*n/label.length,finish:t+duration*(n+1)/label.length,
-    anchor:true,approx:label.length>1,atWordEnd:final && n+1===label.length});
+   found.push({index:pos,length:label.length,begin:t,duration});
    cursor=pos+label.length;previous=t+duration;
   }
   return found;
  }
  let words=matchWords(best.Words,false);
  if(continuityEnabled() && best.DisplayWords?.length){
-  const display=matchWords(best.DisplayWords,true);
-  if(display.length>=words.length)words=display;
+  words=combineWordTimings(text,words,matchWords(best.DisplayWords,true),start,stop);
  }
- for(const w of words)times[w.index]=w;
+ for(const word of words){
+  for(let n=0;n<word.length;n++){
+   times[word.index+n]={index:word.index+n,begin:word.begin+word.duration*n/word.length,
+    finish:word.begin+word.duration*(n+1)/word.length,anchor:true,
+    approx:word.length>1,atWordEnd:final && n+1===word.length};
+  }
+ }
  // Interpolate unmatched display characters only between adjacent word anchors.
  let edge=start,left=0;
  for(let i=0;i<=times.length;i++){
@@ -894,10 +928,11 @@ function receive(result,final,base=0,engine=selectedTier){
  hypothesisStart=start;hypothesisFinish=stop;
  for(const box of boxes)if(box.utterance===utterance)boxAudio(box);
  if(final){
+  finalFlash?.confirm(text,times,refs);
   if(editor.value&&!editor.value.endsWith('\n'))pending.push({text:'\n',range:null});
   azureSource=null;hypothesis='';refs=[];locked=0;sentPrefix=null;utterance++;appendPending()
  }
- draw()
+ drawAzureDesk()
 }
 document.addEventListener('keydown',e=>{
  if(role!=='デスク'||e.key!=='F12')return;
@@ -1007,7 +1042,7 @@ addEventListener('pagehide',event=>{
  }
  clearConfirmation();showKey();
 });
-draw()
+drawAzureDesk()
 watchDesk(configureSpeechRegions,updateAudioVersion);
 roomReady.then(updateAudioVersion);
 </script></body></html>

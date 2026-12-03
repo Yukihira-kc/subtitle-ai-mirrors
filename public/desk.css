@@ -134,19 +134,27 @@ details { position: relative; }
   min-height: 0;
   min-width: 0;
 }
-#pool {
+.azure-pool-surface {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+#pool, #azure-final-ink {
   --text-inset: 10px;
+  padding: 7px var(--text-inset);
+  font: 20px/1.55 "ＭＳ ゴシック", "MS Gothic", monospace;
+  letter-spacing: normal;
+}
+#pool {
   flex: 1;
   width: 100%;
   min-height: 0;
   resize: none;
   overflow: auto;
-  padding: 7px var(--text-inset);
   border: 1px solid #809793;
   border-radius: 4px;
   color: #162a29;
-  font: 20px/1.55 "ＭＳ ゴシック", "MS Gothic", monospace;
-  letter-spacing: normal;
   /* 1ic is the advance of one full-width ideograph in the editor's own font. */
   background-color: #f4f8f6;
   background-image: linear-gradient(#d14a42, #d14a42);
@@ -156,6 +164,27 @@ details { position: relative; }
   background-position: calc(var(--text-inset) + 30em) top;
   background-position: calc(var(--text-inset) + 30ic) top;
 }
+#azure-final-ink {
+  position: absolute;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  color: transparent;
+  forced-color-adjust: none;
+  pointer-events: none;
+  user-select: none;
+}
+#azure-final-ink span {
+  animation: azure-confirmed 600ms ease-in-out 2 forwards;
+}
+@keyframes azure-confirmed {
+  0%, 48% { color: #ce1832; }
+  80%, 100% { color: transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #azure-final-ink span { animation: azure-confirmed-steady 1200ms step-end forwards; }
+}
+@keyframes azure-confirmed-steady { from { color: #ce1832; } to { color: transparent; } }
 .pane-help, footer, #delivery { font-size: .87rem; color: #405b58; }
 .send-row { flex: none; }
 #boxes {
