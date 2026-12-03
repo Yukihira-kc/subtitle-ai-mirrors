@@ -141,6 +141,9 @@ function syncGeminiConnection(){
   updateGeminiControls();
 }
 $('gemini-key').oninput=updateGeminiControls;
+deskSocket.on('geminiKeyRetrying',()=>{
+  if(deskConnected && settingGemini)$('gemini-key-status').textContent='Googleの応答が時間切れになりました。キーを再確認しています（2回目）…';
+});
 $('enable-gemini').onclick=()=>enableGemini();
 $('gemini-key').onkeydown=event=>{
   if(event.key==='Enter' && !event.isComposing){event.preventDefault();$('enable-gemini').click();}

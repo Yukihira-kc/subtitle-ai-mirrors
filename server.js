@@ -15,7 +15,7 @@ const createReviewerDraft=require('./reviewer-draft');
 const {createAiQueue,createAiBoxReview}=require('./ai-box-review');
 const {createComparisonLog}=require('./comparison-log');
 const {parseDictionary}=require('./gemini-dictionary');
-const {createGeminiReview}=require('./gemini-review');
+const {createGeminiReview,GeminiKeyCheckError}=require('./gemini-review');
 const aiSchedule=createAiQueue();
 const azureSpeechKeyLinks={
   F0:installSpeechUsage.portalKeysUrl(process.env,'F0'),
@@ -45,7 +45,7 @@ async function setGeminiKey(socket,data,ack){
   const check=checkingKey=new AbortController();
   try {
     const review=createGeminiReview(key);
-    await review.validateKey(check.signal);
+    await review.validateKey(check.signal,()=>socket.emit('geminiKeyRetrying'));
     if(check.signal.aborted || disposed || !boxes.isDesk(socket.id))return ack({ok:false,error:'デスクでキーを再設定してください。'});
     const keyHash=createHash('sha256').update(key).digest('hex');
     if(provider?.keyHash!==keyHash)stopDictionaryUpload();
@@ -55,8 +55,9 @@ async function setGeminiKey(socket,data,ack){
       notifyDictionary(null);
     }
     ack({ok:true});
-  } catch {
-    ack({ok:false,error:'Gemini APIキーを確認できませんでした。キーと接続を確認してください。'});
+  } catch (error) {
+    if(check.signal.aborted || disposed || !boxes.isDesk(socket.id))return ack({ok:false,error:'デスクのキー確認を中止しました。'});
+    ack({ok:false,error:error instanceof GeminiKeyCheckError ? error.message : '字幕サーバーでGeminiのキー設定を完了できませんでした。'});
   } finally {
     if(checkingKey===check)checkingKey=null;
   }

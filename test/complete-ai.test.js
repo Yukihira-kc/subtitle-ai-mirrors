@@ -60,7 +60,7 @@ function createGeminiReview(key) {
 }
 Module._load = function(request, parent, isMain) {
   if (/^\\.\\/gemini-review(?:\\.js)?$/.test(request))
-    return {createGeminiReview};
+    return {...originalLoad.call(this, request, parent, isMain), createGeminiReview};
   return originalLoad.call(this, request, parent, isMain);
 };
 global.fetch = () => { throw new Error('External network is disabled in this test'); };

@@ -18,6 +18,33 @@ const bytesPerSample = 2;
 const maxAudioBytes = 8 * 1024 * 1024;
 const maxTextLength = 16000;
 
+// Only these locally authored messages may reach the desk. SDK errors can
+// contain a response body, request details, or credentials.
+class GeminiKeyCheckError extends Error {}
+
+function keyCheckFailure(error) {
+  const status = error?.status;
+  if (status === 400) {
+    let details;
+    try { details = JSON.parse(error.message)?.error?.details; } catch {}
+    if (Array.isArray(details) && details.some(item => item?.reason === 'API_KEY_INVALID')) {
+      return 'GoogleがAPIキーを無効と判定しました（HTTP 400）。AI Studioで使用するキーを確認してください。';
+    }
+    return 'Googleがモデル確認のリクエストを受け付けませんでした（HTTP 400）。';
+  }
+  if (status === 401) return 'GoogleがGeminiの認証を拒否しました（HTTP 401）。AI Studioでキーの状態を確認してください。';
+  if (status === 403) return 'GoogleがGeminiへのアクセスを拒否しました（HTTP 403）。キーの利用制限とプロジェクトの権限を確認してください。';
+  if (status === 404) return 'Googleで校正用モデル ' + model + ' を確認できませんでした（HTTP 404）。';
+  if (status === 429) return 'Googleの利用制限に達しました（HTTP 429）。AI Studioでこのプロジェクトの使用量を確認してください。';
+  if (Number.isInteger(status) && status >= 500 && status < 600) return 'Google側でエラーが発生しました（HTTP ' + status + '）。時間をおいてもう一度お試しください。';
+  if (Number.isInteger(status) && status >= 400 && status < 500) return 'Googleがモデル確認のリクエストを拒否しました（HTTP ' + status + '）。';
+  if (error instanceof SyntaxError) return 'Geminiの応答を読み取れませんでした。モデル情報を再確認してください。';
+  if (error?.message === 'fetch failed' || ['ENOTFOUND','EAI_AGAIN','ECONNRESET','ECONNREFUSED'].includes(error?.cause?.code)) {
+    return '字幕サーバーからGoogleへの通信に失敗しました。もう一度お試しください。';
+  }
+  return 'Geminiのモデル確認中に原因を特定できないエラーが発生しました。';
+}
+
 function normalizeWav(wav) {
   // Both desk recorders emit this canonical mono PCM16 header.
   if (!Buffer.isBuffer(wav) || wav.length < headerBytes + bytesPerSample || wav.length > maxAudioBytes ||
@@ -139,10 +166,29 @@ function createGeminiReview(apiKey, { client } = {}) {
     return corrected.trim();
   }
 
-  review.validateKey = async cancel => {
-    const timeout = AbortSignal.timeout(8000);
-    const signal = cancel ? AbortSignal.any([cancel,timeout]) : timeout;
-    await ai.models.get({model,config:{abortSignal:signal,httpOptions:{timeout:8000,retryOptions:{attempts:1}}}});
+  review.validateKey = async (cancel, onRetry) => {
+    // Both attempts together fit within the desk's 45-second acknowledgement.
+    for (const timeout of [8000, 16000]) {
+      cancel?.throwIfAborted();
+      const deadline = AbortSignal.timeout(timeout);
+      const signal = cancel ? AbortSignal.any([cancel,deadline]) : deadline;
+      let info;
+      try {
+        info = await ai.models.get({model,config:{abortSignal:signal,httpOptions:{timeout,retryOptions:{attempts:1}}}});
+        signal.throwIfAborted();
+      } catch (error) {
+        cancel?.throwIfAborted();
+        const timedOut = deadline.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError' ||
+          error?.status === 408 || error?.status === 504 ||
+          ['ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'].includes(error?.cause?.code);
+        if (!timedOut) throw new GeminiKeyCheckError(keyCheckFailure(error));
+        if (timeout === 16000) throw new GeminiKeyCheckError('Geminiの応答待ちが2回とも時間切れになりました。少し待ってから「Geminiを有効にする」を押してください。');
+        onRetry?.();
+        continue;
+      }
+      if (typeof info?.name !== 'string' || !info.name.trim()) throw new GeminiKeyCheckError('Geminiの応答にモデル名が含まれていません。モデル情報を再確認してください。');
+      return;
+    }
   };
 
   review.registerDictionary = async (text, cancel) => {
@@ -165,4 +211,4 @@ function createGeminiReview(apiKey, { client } = {}) {
   return review;
 }
 
-module.exports = { createGeminiReview };
+module.exports = { createGeminiReview, GeminiKeyCheckError };

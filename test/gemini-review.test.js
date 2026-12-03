@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createGeminiReview } = require('../gemini-review');
+const { createGeminiReview, GeminiKeyCheckError } = require('../gemini-review');
 
 function wav(rate, samples) {
   const buffer = Buffer.alloc(44 + samples.length * 2);
@@ -30,6 +30,123 @@ function fixture(chunks, files) {
   } } };
   return { requests, review: createGeminiReview('fixture-key', { client }) };
 }
+
+function keyCheck(get) {
+  const requests = [];
+  const client = {models: {get(request) {
+    requests.push(request);
+    return get(request, requests.length);
+  }}};
+  return {review:createGeminiReview('secret-key-fixture', {client}), requests};
+}
+
+test('Geminiのキー確認はモデル情報だけを取得し、初回で応答すれば一度で終了する', async () => {
+  const {review, requests} = keyCheck(async () => ({name:'models/gemini-3.1-flash-lite'}));
+  await review.validateKey();
+  assert.equal(requests.length, 1);
+  const [request] = requests;
+  assert.equal(request.model, 'gemini-3.1-flash-lite');
+  assert.equal(request.config.httpOptions.timeout, 8000);
+  assert.equal(request.config.httpOptions.retryOptions.attempts, 1);
+  assert.ok(request.config.abortSignal instanceof AbortSignal);
+  assert.ok(!('contents' in request));
+});
+
+test('Googleの期限エラーは一度再試行し、2回目のメタデータ応答で有効化できる', async () => {
+  for (const timeout of [
+    new DOMException('deadline','TimeoutError'),
+    // The SDK's own HTTP deadline aborts its per-request controller.
+    new DOMException('request was aborted','AbortError'),
+    Object.assign(new Error('deadline'), {status:504}),
+  ]) {
+    const {review, requests} = keyCheck(async (_request, attempt) => {
+      if (attempt === 1) throw timeout;
+      return {name:'models/gemini-3.1-flash-lite'};
+    });
+    await review.validateKey();
+    assert.deepEqual(requests.map(({config})=>config.httpOptions.timeout), [8000,16000]);
+    assert.ok(requests.every(({model,config})=>model==='gemini-3.1-flash-lite' && config.httpOptions.retryOptions.attempts===1));
+    assert.notEqual(requests[0].config.abortSignal, requests[1].config.abortSignal);
+  }
+});
+
+test('各試行のタイマーが失効すると、別の期限で再確認し、2回失敗で安全なエラーを返す', async t => {
+  const deadlines = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const timer = new AbortController();
+    deadlines.push(ms);
+    queueMicrotask(()=>timer.abort(new DOMException('secret-key-fixture','TimeoutError')));
+    return timer.signal;
+  });
+  const {review, requests} = keyCheck(({config:{abortSignal}}) => new Promise((resolve,reject) => {
+    if (abortSignal.aborted) reject(abortSignal.reason);
+    else abortSignal.addEventListener('abort',()=>reject(abortSignal.reason),{once:true});
+  }));
+  await assert.rejects(review.validateKey(), error => {
+    assert.ok(error instanceof GeminiKeyCheckError);
+    assert.match(error.message, /時間|タイムアウト/);
+    assert.doesNotMatch(error.message, /secret-key-fixture/);
+    return true;
+  });
+  assert.deepEqual(deadlines, [8000,16000]);
+  assert.equal(requests.length, 2);
+});
+
+test('Geminiのキー確認のキャンセルは、開始前でも通信中でも次のリクエストを出さない', async () => {
+  const closed = new AbortController();
+  closed.abort();
+  const before = keyCheck(async ()=>{throw new Error('呼び出し前に中止されるはず');});
+  await assert.rejects(before.review.validateKey(closed.signal));
+  assert.equal(before.requests.length, 0);
+
+  const switching = new AbortController();
+  const during = keyCheck(async () => {
+    switching.abort();
+    // Some transports report a timeout even after the caller has cancelled.
+    throw new DOMException('network timeout','TimeoutError');
+  });
+  await assert.rejects(during.review.validateKey(switching.signal));
+  assert.equal(during.requests.length, 1);
+});
+
+test('Googleの拒否や未知のエラーは生のキー・詳細を伏せ、拒否理由ごとに案内する', async () => {
+  const replies = new Map();
+  for (const status of [400,401,403,404,429,500,503,undefined]) {
+    const cause = Object.assign(new Error('upstream-details secret-key-fixture'),{status});
+    const {review,requests} = keyCheck(async ()=>{throw cause;});
+    await assert.rejects(review.validateKey(), error => {
+      assert.ok(error instanceof GeminiKeyCheckError);
+      assert.match(error.message, /[ぁ-んァ-ン一-龯]/);
+      assert.doesNotMatch(error.message, /secret-key-fixture|upstream-details/);
+      replies.set(status,error.message);
+      return true;
+    });
+    assert.equal(requests.length,1,'Google HTTP '+status);
+  }
+  assert.notEqual(replies.get(403),replies.get(404));
+  assert.notEqual(replies.get(429),replies.get(401));
+  assert.notEqual(replies.get(404),replies.get(undefined));
+});
+
+test('キー無効の判定にはGoogleの理由コードを使い、応答が壊れた場合は通過させない', async () => {
+  const sensitive = 'upstream-details secret-key-fixture';
+  const errorBody = JSON.stringify({error:{message:sensitive,details:[{reason:'API_KEY_INVALID',metadata:{debug:sensitive}}]}});
+  for (const [reply,message] of [
+    [async ()=>{throw Object.assign(new Error(errorBody),{status:400});}, /GoogleがAPIキーを無効.*400/],
+    [async ()=>{throw new SyntaxError(sensitive);}, /応答を読み取れません/],
+    [async ()=>({debug:sensitive}), /モデル名/],
+    [async ()=>({name:'    ',debug:sensitive}), /モデル名/],
+  ]) {
+    const {review,requests}=keyCheck(reply);
+    await assert.rejects(review.validateKey(),error=>{
+      assert.ok(error instanceof GeminiKeyCheckError);
+      assert.match(error.message,message);
+      assert.doesNotMatch(error.message,/upstream-details|secret-key-fixture/);
+      return true;
+    });
+    assert.equal(requests.length,1);
+  }
+});
 
 test('Gemini receives editorial instructions and source text with the original 16 kHz WAV', async () => {
   const { review, requests } = fixture([
