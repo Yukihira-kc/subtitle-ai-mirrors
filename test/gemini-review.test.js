@@ -148,6 +148,33 @@ test('キー無効の判定にはGoogleの理由コードを使い、応答が�
   }
 });
 
+test('HTTP 400はGoogleの応答形式や理由に応じて案内し、応答の原文を表示しない', async () => {
+  const secret = 'upstream-details secret-key-fixture';
+  const cases = [
+    [[{error:{details:[{reason:'API_KEY_INVALID', metadata:{debug:secret}}]}}], /APIキーを無効/],
+    [{error:{message:'API key not valid. '+secret}}, /APIキーを無効/],
+    [{error:{details:[{reason:'API_KEY_IP_ADDRESS_BLOCKED', metadata:{debug:secret}}]}}, /IPアドレス/],
+    [{error:{status:'FAILED_PRECONDITION',message:'User location is not supported for the API use. '+secret}}, /利用地域/],
+    [{error:{details:[{reason:'BILLING_DISABLED'}],message:secret}}, /請求設定/],
+    [{error:{details:[{fieldViolations:[{field:'name',description:secret}]}]}}, /モデル指定/],
+    [{error:{status:'INVALID_ARGUMENT',message:secret}}, /INVALID_ARGUMENT/],
+    [{error:{status:'FAILED_PRECONDITION',message:secret}}, /FAILED_PRECONDITION/],
+    [{error:{status:secret,message:secret}}, /HTTP 400/],
+  ];
+  for (const [body,expected] of cases) {
+    const {review,requests}=keyCheck(async () => {
+      throw Object.assign(new Error(JSON.stringify(body)),{status:400});
+    });
+    await assert.rejects(review.validateKey(),error=>{
+      assert.ok(error instanceof GeminiKeyCheckError);
+      assert.match(error.message,expected);
+      assert.doesNotMatch(error.message,/upstream-details|secret-key-fixture/);
+      return true;
+    });
+    assert.equal(requests.length,1);
+  }
+});
+
 test('Gemini receives editorial instructions and source text with the original 16 kHz WAV', async () => {
   const { review, requests } = fixture([
     { text: 'ここは' }, {}, { text: '校正済み\n字幕です。', candidates: [{ finishReason: 'STOP' }] },

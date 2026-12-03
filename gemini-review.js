@@ -22,16 +22,44 @@ const maxTextLength = 16000;
 // contain a response body, request details, or credentials.
 class GeminiKeyCheckError extends Error {}
 
+function googleErrorDetails(error) {
+  let response;
+  try { response = JSON.parse(error.message); } catch { return {}; }
+  if (Array.isArray(response)) response = response.find(item => item?.error);
+  return response?.error || {};
+}
+
+function badModelRequest(error) {
+  const {status, details, message} = googleErrorDetails(error);
+  const reasons = Array.isArray(details) ? details.map(item => item?.reason) : [];
+  const providerMessage = typeof message === 'string' ? message : '';
+  if (reasons.includes('API_KEY_INVALID') || /^API key not valid\b/i.test(providerMessage)) {
+    return 'GoogleがAPIキーを無効と判定しました（HTTP 400）。AI Studioで使用するキーを確認してください。';
+  }
+  if (reasons.includes('API_KEY_IP_ADDRESS_BLOCKED')) {
+    return 'Googleが字幕サーバーのIPアドレスをAPIキーの利用制限で拒否しました（HTTP 400）。';
+  }
+  if (reasons.includes('API_KEY_HTTP_REFERRER_BLOCKED') || reasons.includes('API_KEY_SERVICE_BLOCKED')) {
+    return 'GoogleがAPIキーの利用制限によりGeminiへのアクセスを拒否しました（HTTP 400）。';
+  }
+  if (/user location is not supported\b|free tier is not available in your country/i.test(providerMessage)) {
+    return 'Googleが字幕サーバーからの接続を、利用地域の条件により拒否しました（HTTP 400）。';
+  }
+  if (reasons.includes('BILLING_DISABLED') || /^(?:billing (?:is not enabled|must be enabled)|please enable billing)\b/i.test(providerMessage)) {
+    return 'Googleがこのプロジェクトの請求設定によりGeminiへのアクセスを拒否しました（HTTP 400）。';
+  }
+  if (Array.isArray(details) && details.some(item => Array.isArray(item?.fieldViolations) &&
+      item.fieldViolations.some(field => ['name', 'model'].includes(field?.field)))) {
+    return 'Googleが確認リクエストのモデル指定を拒否しました（HTTP 400）。';
+  }
+  if (status === 'FAILED_PRECONDITION') return 'Googleが利用条件を満たしていないと返しました（HTTP 400 / FAILED_PRECONDITION）。';
+  if (status === 'INVALID_ARGUMENT') return 'Googleがモデル確認の指定を無効と返しました（HTTP 400 / INVALID_ARGUMENT）。';
+  return 'Googleがモデル確認のリクエストを受け付けませんでした（HTTP 400）。';
+}
+
 function keyCheckFailure(error) {
   const status = error?.status;
-  if (status === 400) {
-    let details;
-    try { details = JSON.parse(error.message)?.error?.details; } catch {}
-    if (Array.isArray(details) && details.some(item => item?.reason === 'API_KEY_INVALID')) {
-      return 'GoogleがAPIキーを無効と判定しました（HTTP 400）。AI Studioで使用するキーを確認してください。';
-    }
-    return 'Googleがモデル確認のリクエストを受け付けませんでした（HTTP 400）。';
-  }
+  if (status === 400) return badModelRequest(error);
   if (status === 401) return 'GoogleがGeminiの認証を拒否しました（HTTP 401）。AI Studioでキーの状態を確認してください。';
   if (status === 403) return 'GoogleがGeminiへのアクセスを拒否しました（HTTP 403）。キーの利用制限とプロジェクトの権限を確認してください。';
   if (status === 404) return 'Googleで校正用モデル ' + model + ' を確認できませんでした（HTTP 404）。';
