@@ -131,6 +131,34 @@ function appendPending(){
 }
 const deskEditWords=typeof Intl.Segmenter==='function'?new Intl.Segmenter('ja',{granularity:'word'}):null;
 const pendingEditWords=new Set();
+// Keep the acoustic tail of a hidden Azure period for F12, including after IME edits.
+const hiddenAzurePeriods=new WeakMap();
+function filterFinalAzurePeriod(text,times,finalRefs){
+ const body=text.trimEnd();
+ if(!body.endsWith('。'))return;
+ const index=body.length-1;
+ const period=times[index];
+ const at=marks.findLastIndex(mark=>mark && (mark===period || mark===finalRefs[index]));
+ if(at<0 || editor.value[at]!=='。' || marks[at].deskEdited)return;
+ const phrase=body.slice(0,index);
+ // Keep explicit sentence endings. A particle, connective, or ambiguous
+ // fragment may end an Azure segment while the speaker is still mid-sentence.
+ const explicitEnd=/(?:です|ます|でした|ました|ません(?:でした)?|でしょう|ましょう|ください|下さい)(?:か|ね|よ)?$/u.test(phrase) ||
+  /(?:である|であった|だった|となった|している|していた|とする|終わった|決まった|[\p{Script=Han}々](?:した|された|する))(?:か|ね|よ)?$/u.test(phrase) ||
+  /(?:^|[。！？])(?:はい|いいえ|ありがとう|おめでとう)$/u.test(phrase);
+ const previous=marks[at-1];
+ const manualPeriod=editor.value[at-1]==='。' && previous!==finalRefs[index-1];
+ if(explicitEnd && !manualPeriod)return;
+ // The desk may already have typed a period, a newline, or another draft
+ // after this speech. Keep the period's audio with the recognized phrase.
+ const lastSpoken=marks.findLastIndex((mark,i)=>i<at && mark &&
+  (mark===times[index-1] || mark===finalRefs[index-1]));
+ if(lastSpoken>=0)hiddenAzurePeriods.set(marks[lastSpoken],marks[at]);
+ else if(previous && finalRefs.includes(previous.sourceTail || previous))hiddenAzurePeriods.set(previous,marks[at]);
+ editor.setRangeText('',at,at+1,'preserve');
+ marks.splice(at,1);
+ confirmedValue=editor.value;
+}
 function editedTimings(text,replaced){
  const result=Array(text.length).fill(null);
  if(!replaced.length || !text)return result;
@@ -320,9 +348,15 @@ $('cut').onclick=()=>{
  if(!match)return;
  const text=match[1],length=match[0].length,offset=match[0].indexOf(text);
  const ranges=marks.slice(offset,offset+text.length).filter(Boolean);
+ const last=ranges.at(-1);
+ const source=last?.sourceTail || last;
+ const hiddenPeriod=hiddenAzurePeriods.get(last) ||
+  (last && last.finish===source.finish && hiddenAzurePeriods.get(source));
+ if(hiddenPeriod)ranges.push(hiddenPeriod);
  const box={id:boxes.length+1,text,ranges,utterance,owner:null,sent:false};
  if(continuityEnabled()){
-  for(let i=text.trimEnd().length-1;i>=0;i--){
+  if(hiddenPeriod?.atWordEnd)box.wordEnd=hiddenPeriod.finish;
+  for(let i=text.trimEnd().length-1;box.wordEnd===undefined && i>=0;i--){
    const mark=marks[offset+i];
    if(mark?.atWordEnd && !mark.deskEdited){box.wordEnd=mark.finish;break}
    if(!/[\s。！？、,.!?\p{Pe}\p{Pf}]/u.test(text[i]))break;
@@ -928,6 +962,7 @@ function receive(result,final,base=0,engine=selectedTier){
  hypothesisStart=start;hypothesisFinish=stop;
  for(const box of boxes)if(box.utterance===utterance)boxAudio(box);
  if(final){
+  filterFinalAzurePeriod(text,times,refs);
   finalFlash?.confirm(text,times,refs);
   if(editor.value&&!editor.value.endsWith('\n'))pending.push({text:'\n',range:null});
   azureSource=null;hypothesis='';refs=[];locked=0;sentPrefix=null;utterance++;appendPending()
@@ -965,7 +1000,7 @@ $('start').onclick=async()=>{
   SpeechSDK.Recognizer.enableTelemetry(false);
   const config=SpeechSDK.SpeechConfig.fromSubscription(key,region);
   config.speechRecognitionLanguage='ja-JP';config.outputFormat=SpeechSDK.OutputFormat.Detailed;
-  config.setProperty(SpeechSDK.PropertyId.Speech_SegmentationSilenceTimeoutMs,'350');
+  config.setProperty(SpeechSDK.PropertyId.Speech_SegmentationSilenceTimeoutMs,'200');
   config.requestWordLevelTimestamps();
   push=SpeechSDK.AudioInputStream.createPushStream(SpeechSDK.AudioStreamFormat.getWaveFormatPCM(rate,16,1));
   recognizer=new SpeechSDK.SpeechRecognizer(config,SpeechSDK.AudioConfig.fromStreamInput(push));

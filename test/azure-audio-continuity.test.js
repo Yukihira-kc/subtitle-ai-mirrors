@@ -21,7 +21,7 @@ class Field extends EventTarget {
   focus() {}
   click() { this.onclick(); }
 }
-function desk(mode='complete-ai', capability=true, savedVersion) {
+function desk(mode='complete-ai', capability=true, savedVersion, comparisonLogAvailable=false) {
   const fields=new Map(), boxes=[], captures=[];
   const get=id=>{
     if(!fields.has(id))fields.set(id,new Field());
@@ -34,7 +34,7 @@ function desk(mode='complete-ai', capability=true, savedVersion) {
   if(savedVersion)storage.set('test/azure-box-audio-version',savedVersion);
   const sandbox=vm.createContext({
     document:doc, location:{hash:''}, Blob, boxes, role:'デスク', deskMode:mode, recordingKey:'desk-page',
-    deskAudioContinuity:capability, deskOnline:true, deskSocket, comparisonLogAvailable:false, console, roomReady:Promise.resolve(),
+    deskAudioContinuity:capability, deskOnline:true, deskSocket, comparisonLogAvailable, console, roomReady:Promise.resolve(),
     setTimeout, clearTimeout,
     SubtitleConnection:{storageKey:key=>'test/'+key},
     sessionStorage:{
@@ -92,6 +92,38 @@ function desk(mode='complete-ai', capability=true, savedVersion) {
 function ranges(app) {
   return app.boxes.map(box=>[box.text,box.audioRange.start,box.audioRange.end]);
 }
+
+test('Azure確定文の末尾の句点だけを選別し、原文と語時刻がない箱の末尾を保つ',()=>{
+  for(const [raw,visible] of [
+    ['本件につきましては。','本件につきましては'],
+    ['資料に記載しておりますので。','資料に記載しておりますので'],
+    ['以上で説明を終わります。','以上で説明を終わります。'],
+    ['本日の議案は承認された。','本日の議案は承認された。'],
+    ['1.5倍です。続いて、次の件ですが。','1.5倍です。続いて、次の件ですが'],
+  ]){
+    const app=desk('complete-ai',true,undefined,true);
+    app.page.begin();app.page.add(new Int16Array(rate*2));
+    app.page.result(raw,0,2,false);
+    app.page.result(raw,0,2,true);
+    assert.equal(app.editor.value,visible+'\n');
+    app.send();
+    assert.deepEqual(ranges(app),[[visible,0,2*rate]]);
+    assert.equal(app.boxes[0].ranges[0].recognitionSource.text,raw);
+  }
+});
+
+test('手入力の句点とその後の手入力は、Azureが句点付きで確定しても残る',()=>{
+  for(const manual of ['。','。\n次の手入力']){
+    const app=desk();app.page.begin();app.page.add(new Int16Array(rate*2));
+    const interim='本件につきましては';
+    app.page.result(interim,0,1.5,false);
+    app.edit(interim.length,interim.length,manual);
+    app.page.result(interim+'。',0,2,true,[],[[interim+'。',0,2]]);
+    assert.equal(app.editor.value,interim+manual+'\n');
+    app.send();
+    assert.deepEqual(ranges(app),[[interim+'。',0,rate*2]]);
+  }
+});
 
 test('途中結果をその場で直して改行・F12でき、後から届いた確定結果は未送信の続きを更新する',()=>{
   const app=desk();
@@ -167,10 +199,10 @@ test('確定語の後の句点でF12を押しても語の終了時刻を維持�
   app.page.result('晴れ',.4,1,false);
   app.page.result('晴れ。',.4,1.35,true,[['晴れ',.4,1.1]]);
   app.send();
-  assert.deepEqual(ranges(app),[['晴れ。',0,17600]]);
+  assert.deepEqual(ranges(app),[['晴れ',0,17600]]);
   app.page.result('次。',1.42,2,true,[['次',1.42,2]]);
   app.send();
-  assert.deepEqual(ranges(app),[['晴れ。',0,17600],['次。',17600,32000]]);
+  assert.deepEqual(ranges(app),[['晴れ',0,17600],['次',17600,32000]]);
 });
 
 test('最終語をデスクが書き換えた箱には元の語末の時刻を強制しない',()=>{
@@ -180,7 +212,7 @@ test('最終語をデスクが書き換えた箱には元の語末の時刻を�
   app.page.result('晴れ。',.4,1.35,true,[['晴れ',.4,1.1]]);
   app.edit(1,2,'天');
   app.send();
-  assert.deepEqual(ranges(app),[['晴天。',0,21600]]);
+  assert.deepEqual(ranges(app),[['晴天',0,21600]]);
 });
 
 test('IMEで複数語を変換してから改行しても、各箱が対応するAzureの語時刻で切れる',()=>{
@@ -628,8 +660,8 @@ test('別表記の末尾が同じでも、確定語の時刻が示す実際の�
   app.page.result('きょう',0,1.08,false);
   app.page.result('きょうも',0,1.36,false);
   app.page.result('きょうも。',0,1.4,true,[['きょう',0,1.01],['も',1.04,1.36]]);
-  assert.equal(app.editor.value,'も。\n');app.send();
-  assert.deepEqual(ranges(app),[['今日も',0,16000],['も。',16000,21760]]);
+  assert.equal(app.editor.value,'も\n');app.send();
+  assert.deepEqual(ranges(app),[['今日も',0,16000],['も',16000,21760]]);
 });
 
 test('表記が切り替わっても、新たな語の先頭が送信済み語の末尾と同じだけでは削らない',()=>{
@@ -813,10 +845,11 @@ test('表記が変わって2回F12を押した発話は、元の表記で確定�
     const words=[['本日',0,.4],['の',.4,.51],['議案',.51,1],['について',1,1.8]];
     if(extra)words.push([extra.replace(/^、/u,''),1.8,2.5]);
     app.page.result('本日の議案について'+extra+'。',0,extra?2.5:1.8,true,words);
-    assert.equal(app.editor.value,extra?extra+'。\n':'');
+    const visible=extra==='続きです'?'続きです。':extra;
+    assert.equal(app.editor.value,visible?visible+'\n':'');
     app.send();
     assert.deepEqual(ranges(app).slice(0,2),previous);
-    assert.deepEqual(app.boxes.slice(2).map(box=>box.text),extra?[extra+'。']:[]);
+    assert.deepEqual(app.boxes.slice(2).map(box=>box.text),visible?[visible]:[]);
   }
 });
 
@@ -825,8 +858,8 @@ test('2箱目のF12後、語時刻がなく別表記が同じ語で終わるだ�
   app.page.result('本日の議案',0,1,false);app.send();
   app.page.result('ほんじつの議案について',0,1.7,false);app.send();
   app.page.result('本日の議案について。',0,2.2,true);
-  assert.equal(app.editor.value,'について。\n');app.send();
-  assert.equal(app.boxes[2].text,'について。');
+  assert.equal(app.editor.value,'について\n');app.send();
+  assert.equal(app.boxes[2].text,'について');
   assert.deepEqual([app.boxes[2].audioRange.start,app.boxes[2].audioRange.end],[27200,35200]);
 });
 
