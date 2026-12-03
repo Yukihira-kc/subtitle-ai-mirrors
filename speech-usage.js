@@ -5,6 +5,8 @@ const {timingSafeEqual} = require('node:crypto');
 const origins = new Set([
   'https://subtitle-ai-mirrors.vercel.app',
   'https://subtitle-ai-mirrors-th6k36zl5ltja.azurewebsites.net',
+  'https://subtitle-ai-mirror-oregon.onrender.com',
+  'https://subtitle-ai-mirror-server.onrender.com',
 ]);
 const management = 'https://management.azure.com';
 const metricName = 'AudioSecondsTranscribed';

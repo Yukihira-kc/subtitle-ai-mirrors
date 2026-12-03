@@ -9,6 +9,8 @@ const install = require('../speech-usage');
 
 const vercel = 'https://subtitle-ai-mirrors.vercel.app';
 const azure = 'https://subtitle-ai-mirrors-th6k36zl5ltja.azurewebsites.net';
+const oregon = 'https://subtitle-ai-mirror-oregon.onrender.com';
+const singapore = 'https://subtitle-ai-mirror-server.onrender.com';
 const proof = value => createHash('sha256').update('subtitle-mirror-usage:v1:' + value.trim()).digest('hex');
 const auth = value => ({Authorization:'Bearer ' + proof(value)});
 const resourceBase = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/字幕グループ/providers/Microsoft.CognitiveServices/accounts/';
@@ -63,7 +65,7 @@ async function fixture(t, overrides={}, arm=()=>metricResponse(543.75)) {
 
 test('speech usage protects credentials, cross-origin preflight and cached values before calling Azure',async t=>{
   const app=await fixture(t);
-  for(const origin of [azure,vercel]){
+  for(const origin of [azure,vercel,oregon,singapore]){
     const r=await app.get('F0',{Origin:origin,'Access-Control-Request-Method':'GET','Access-Control-Request-Headers':'authorization'},'OPTIONS');
     assert.equal(r.status,204);assert.equal(r.headers.get('Access-Control-Allow-Origin'),origin);
     assert.match(r.headers.get('Access-Control-Allow-Headers'),/Authorization/i);

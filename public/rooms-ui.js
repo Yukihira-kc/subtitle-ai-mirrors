@@ -1,6 +1,16 @@
 (function(){
   'use strict';
   const C=SubtitleConnection,$=id=>document.getElementById(id),params=new URLSearchParams(location.search);
+  const backendHost=new URL(C.url).hostname;
+  let environment='';
+  if(backendHost.endsWith('.azurewebsites.net'))environment='Azure';
+  else if(backendHost==='subtitle-ai-mirror-oregon.onrender.com')environment='Vercel（オレゴン）';
+  else if(backendHost==='subtitle-ai-mirror-server.onrender.com')environment='Vercel（シンガポール）';
+  if(environment){
+    const title=$('lobby-title');
+    title.querySelector('small').append('　'+environment);
+    document.title=title.textContent;
+  }
   const directNext=['index.html','reviewer.html','output.html','desk.html','azure.html'].includes(params.get('next'))?params.get('next'):'index.html';
   const completeAiOption=$('new-mode').querySelector('option[value="complete-ai"]');
   let selected=null,selection=0,busy=false;
