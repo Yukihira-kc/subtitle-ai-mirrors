@@ -1,6 +1,9 @@
 'use strict';
 
 const { setTimeout: delay } = require('node:timers/promises');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { channel } = require('node:diagnostics_channel');
+const { createHash } = require('node:crypto');
 const { GoogleGenAI } = require('@google/genai');
 
 const model = 'gemini-3.1-flash-lite';
@@ -18,8 +21,49 @@ const bytesPerSample = 2;
 const maxAudioBytes = 8 * 1024 * 1024;
 const maxTextLength = 16000;
 
-// Only these locally authored messages may reach the desk. SDK errors can
-// contain a response body, request details, or credentials.
+const keyCheckTrace = new AsyncLocalStorage();
+const tracedRequests = new WeakMap();
+const diagnosticsEnabled = process.env.RENDER === 'true' && process.env.GEMINI_DIAG === '1';
+const instance = process.env.RENDER_INSTANCE_ID
+  ? createHash('sha256').update(process.env.RENDER_INSTANCE_ID).digest('hex').slice(0,12)
+  : null;
+const idHeaders = new Set(['x-goog-request-id','x-request-id','x-cloud-trace-context']);
+const providerStatuses = new Set(['FAILED_PRECONDITION','INVALID_ARGUMENT','PERMISSION_DENIED','UNAUTHENTICATED','RESOURCE_EXHAUSTED','UNAVAILABLE','INTERNAL','NOT_FOUND']);
+const credentialReasons = new Set(['API_KEY_INVALID','API_KEY_IP_ADDRESS_BLOCKED','API_KEY_HTTP_REFERRER_BLOCKED','API_KEY_SERVICE_BLOCKED','BILLING_DISABLED']);
+const validRequestId = value => typeof value === 'string' && /^[A-Za-z0-9_./;=-]{8,128}$/.test(value);
+
+// Watch the existing SDK request without changing the HTTP client or saving
+// its headers, URL query, or response body. Pooled connections may report
+// events outside the original async context.
+if (diagnosticsEnabled) {
+  channel('undici:request:create').subscribe(({request}) => {
+    const trace = keyCheckTrace.getStore();
+    if (trace && request?.method === 'GET' && request.path?.split('?')[0] === '/v1beta/models/'+model) {
+      tracedRequests.set(request,trace);
+      trace.endpoint = request.origin === 'https://generativelanguage.googleapis.com' ? 'Google' : 'other';
+    }
+  });
+  channel('undici:client:sendHeaders').subscribe(({request,socket}) => {
+    const trace = tracedRequests.get(request);
+    const family = socket?.remoteFamily;
+    if (trace && (family === 'IPv4' || family === 'IPv6')) trace.family = family;
+  });
+  channel('undici:request:headers').subscribe(({request,response}) => {
+    const trace = tracedRequests.get(request);
+    if (!trace) return;
+    trace.respondedAt = new Date().toISOString();
+    trace.httpStatus = response?.statusCode;
+    const headers = response?.headers;
+    if (!Array.isArray(headers)) return;
+    for (let i=0;i+1<headers.length;i+=2) {
+      const name = String(headers[i]).toLowerCase();
+      if (!idHeaders.has(name)) continue;
+      const value = String(headers[i+1]);
+      if (validRequestId(value)) trace[name] = value;
+    }
+  });
+}
+
 class GeminiKeyCheckError extends Error {}
 
 function googleErrorDetails(error) {
@@ -27,6 +71,38 @@ function googleErrorDetails(error) {
   try { response = JSON.parse(error.message); } catch { return {}; }
   if (Array.isArray(response)) response = response.find(item => item?.error);
   return response?.error || {};
+}
+
+function regionReason(error) {
+  if (error?.status !== 400) return null;
+  const message = googleErrorDetails(error).message;
+  if (typeof message !== 'string') return null;
+  if (/free tier is not available in your country/i.test(message)) return 'FREE_TIER_REGION';
+  if (/user location is not supported\b|this api is not available in your current location\b/i.test(message)) return 'LOCATION_UNSUPPORTED';
+  return null;
+}
+
+function reportModelCheck(trace, key, error) {
+  if (!trace) return;
+  const {status,details,message} = error ? googleErrorDetails(error) : {};
+  const reasons = Array.isArray(details) ? details.map(item => item?.reason) : [];
+  const reason = error
+    ? reasons.find(code => credentialReasons.has(code)) ||
+      (/^API key not valid\b/i.test(message) ? 'API_KEY_INVALID' : regionReason(error)) || null
+    : 'OK';
+  const safeId = value => validRequestId(value) && !value.includes(key) && !/(?:AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{16,})/.test(value);
+  const requestIds = Object.fromEntries([...idHeaders].filter(name => safeId(trace[name])).map(name => [name,trace[name]]));
+  const rpcRequestId = Array.isArray(details) && details.find(info=>
+    info?.['@type'] === 'type.googleapis.com/google.rpc.RequestInfo')?.requestId;
+  if (safeId(rpcRequestId)) requestIds.rpcRequestId = rpcRequestId;
+  const httpStatus = trace.httpStatus ?? error?.status;
+  console.info('[Gemini model check]',JSON.stringify({
+    outcome:error ? 'error' : 'success',reason,httpStatus:Number.isInteger(httpStatus)?httpStatus:null,
+    googleStatus:providerStatuses.has(status)?status:null,model,
+    at:trace.respondedAt || new Date().toISOString(),
+    instance,endpoint:trace.endpoint || null,googleConnection:trace.family || null,
+    requestIds,
+  }));
 }
 
 function badModelRequest(error) {
@@ -42,9 +118,9 @@ function badModelRequest(error) {
   if (reasons.includes('API_KEY_HTTP_REFERRER_BLOCKED') || reasons.includes('API_KEY_SERVICE_BLOCKED')) {
     return 'GoogleがAPIキーの利用制限によりGeminiへのアクセスを拒否しました（HTTP 400）。';
   }
-  if (/user location is not supported\b|free tier is not available in your country/i.test(providerMessage)) {
-    return 'Googleが字幕サーバーからの接続を、利用地域の条件により拒否しました（HTTP 400）。';
-  }
+  const region = regionReason(error);
+  if (region === 'FREE_TIER_REGION') return 'Googleが字幕サーバーの接続地域では無料枠を使えないと返しました（HTTP 400）。';
+  if (region === 'LOCATION_UNSUPPORTED') return 'Googleが字幕サーバーからの接続を対応地域外と判定しました（HTTP 400）。';
   if (reasons.includes('BILLING_DISABLED') || /^(?:billing (?:is not enabled|must be enabled)|please enable billing)\b/i.test(providerMessage)) {
     return 'Googleがこのプロジェクトの請求設定によりGeminiへのアクセスを拒否しました（HTTP 400）。';
   }
@@ -137,7 +213,8 @@ async function uploadDictionary(files, text, signal) {
 
 function createGeminiReview(apiKey, { client } = {}) {
   if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Gemini APIキーを入力してください。');
-  const ai = client ?? new GoogleGenAI({ apiKey: apiKey.trim(), vertexai: false });
+  const key = apiKey.trim();
+  const ai = client ?? new GoogleGenAI({ apiKey:key, vertexai: false });
 
   async function review({ audio, text, signal, dictionary, continuityAudio=false }) {
     signal?.throwIfAborted();
@@ -200,12 +277,15 @@ function createGeminiReview(apiKey, { client } = {}) {
       cancel?.throwIfAborted();
       const deadline = AbortSignal.timeout(timeout);
       const signal = cancel ? AbortSignal.any([cancel,deadline]) : deadline;
+      const trace = diagnosticsEnabled ? {} : null;
       let info;
       try {
-        info = await ai.models.get({model,config:{abortSignal:signal,httpOptions:{timeout,retryOptions:{attempts:1}}}});
+        const lookup = () => ai.models.get({model,config:{abortSignal:signal,httpOptions:{timeout,retryOptions:{attempts:1}}}});
+        info = await (trace ? keyCheckTrace.run(trace,lookup) : lookup());
         signal.throwIfAborted();
       } catch (error) {
         cancel?.throwIfAborted();
+        reportModelCheck(trace,key,error);
         const timedOut = deadline.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError' ||
           error?.status === 408 || error?.status === 504 ||
           ['ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'].includes(error?.cause?.code);
@@ -215,6 +295,7 @@ function createGeminiReview(apiKey, { client } = {}) {
         continue;
       }
       if (typeof info?.name !== 'string' || !info.name.trim()) throw new GeminiKeyCheckError('Geminiの応答にモデル名が含まれていません。モデル情報を再確認してください。');
+      reportModelCheck(trace,key);
       return;
     }
   };
