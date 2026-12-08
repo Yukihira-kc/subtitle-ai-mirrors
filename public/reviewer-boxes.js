@@ -73,6 +73,7 @@ window.ReviewerBoxes = {
       let position = 0, length, nextStart = 0;
       const chunkBytes = 64 * 1024;
       const scheduled = [];
+      const silence = current.tempo ? new ReviewerSilence(16000) : null;
       do {
         const headerBytes = position === 0 ? 44 : 0;
         const until = position + chunkBytes + headerBytes - 1;
@@ -93,7 +94,10 @@ window.ReviewerBoxes = {
         let channel = new Float32Array(samples);
         for (let i=0;i<samples;i++) channel[i] = bytes.getInt16(headerBytes+2*i,true)/32768;
         position += bytes.byteLength;
-        if (current.tempo) channel = current.tempo.push(channel,position === length);
+        if (current.tempo) {
+          const final = position === length;
+          channel = current.tempo.push(silence.push(channel,final),final);
+        }
         if (channel.length) {
           const buffer = context.createBuffer(1,channel.length,16000);
           buffer.copyToChannel(channel,0);
@@ -107,10 +111,30 @@ window.ReviewerBoxes = {
       await Promise.all(scheduled);
     }
 
-    // A legacy clip is already downloaded in full. Firefox's media element
-    // can preserve pitch natively for it, with no additional HTTP request.
+    async function shortenLegacyWav(blob) {
+      const bytes = await blob.arrayBuffer();
+      if (bytes.byteLength < 44 || bytes.byteLength % 2) return blob;
+      const header = new DataView(bytes,0,44);
+      const tag = offset => String.fromCharCode(...new Uint8Array(bytes,offset,4));
+      // Only the canonical mono PCM16 format written by the two desk recorders.
+      if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE' || tag(12) !== 'fmt ' || tag(36) !== 'data' ||
+          header.getUint32(16,true) !== 16 || header.getUint16(20,true) !== 1 ||
+          header.getUint16(22,true) !== 1 || header.getUint16(34,true) !== 16 ||
+          header.getUint32(40,true) !== bytes.byteLength-44) return blob;
+      const rate = header.getUint32(24,true);
+      const samples = new Int16Array(bytes,44);
+      if (rate < 8000 || rate > 192000 || samples.length < rate) return blob;
+      const shortened = new ReviewerSilence(rate).push(samples,true);
+      if (shortened.length === samples.length) return blob;
+      header.setUint32(4,36+shortened.byteLength,true);
+      header.setUint32(40,shortened.byteLength,true);
+      return new Blob([header,shortened],{type:'audio/wav'});
+    }
+
+    // A legacy clip is downloaded once. Firefox preserves pitch natively.
     async function playLegacy(response,current,fast) {
-      const blob = await response.blob();
+      let blob = await response.blob();
+      if (fast && active === current) blob = await shortenLegacyWav(blob);
       if (active !== current) return;
       const url = URL.createObjectURL(blob);
       const media = new Audio();
