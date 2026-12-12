@@ -8,6 +8,8 @@ let comparisonAvailable=false, comparisonAcquiredId=0, exportingComparison=false
 const reviewDictionary=GeminiDictionary.create(socket);
 const aiReview=ReviewerBoxes.create(SubtitleConnection, {
   available:()=>ready && socket.connected && !composing && !pending && !blocked,
+  pendingSendId:()=>ready && socket.connected && !composing && !blocked &&
+    pending?.request.kind==='send-all' && pending.generation===draftGeneration ? pending.request.id : null,
   take:async id=>{
     const connection=socket.id, requestedSession=session;
     const result=await socket.timeout(4000).emitWithAck('takeAiReviewBox',{id,session});
@@ -73,6 +75,10 @@ function writeDraft(confirmed){
 }
 function draftEdited(){
   if(reviewDraft){draftChanged=true;draftGeneration++;queueDraftSave();}
+  if(pending?.request.kind==='send-all'){
+    aiReview.finishQueued();
+    aiReview.refreshControls();
+  }
   save();
 }
 function requireDraftReview(message){
@@ -197,6 +203,7 @@ function transmit(){
     }
     if(!result?.ok){
       pending=null;
+      aiReview.finishQueued();
       if(result?.code==='DRAFT_TOO_LARGE'){
         status(result.error);buttons();save();queueDraftSave();scheduleThrough();
       }else requireDraftReview(result?.error||'送出できませんでした');
@@ -223,6 +230,8 @@ function complete(result){
   }else status('字幕をアウトしました');
   pending=null;ackResult=null;
   if(deferredSettings){const s=deferredSettings;deferredSettings=null;applySettings(s);}
+  aiReview.finishQueued(operation.request.kind==='send-all' && operation.generation===draftGeneration &&
+    !editorText() ? operation.request.id : null);
   buttons();save();queueDraftSave();scheduleThrough();
 }
 $('out').onclick=()=>{if(!ready||pending||blocked||composing)return;pending={request:{id:operationId(),kind:'out'}};save();buttons();transmit();};
@@ -230,7 +239,7 @@ $('conflict').onclick=()=>{
   if(reviewDraft){if(ready&&socket.connected&&!composing&&!pending)writeDraft(true);return;}
   blocked=false;$('conflict').style.display='none';status('送出を再開できます');save();scheduleThrough();buttons();
 };
-edit.addEventListener('compositionstart',()=>{composing=true;buttons();});
+edit.addEventListener('compositionstart',()=>{composing=true;aiReview.finishQueued();buttons();});
 edit.addEventListener('compositionend',()=>{setTimeout(()=>{composing=false;if(ackResult)complete(ackResult);if(deferredSettings&&!pending){const s=deferredSettings;deferredSettings=null;applySettings(s);}save();queueDraftSave();buttons();scheduleThrough();},0);});
 // 改行と貼り付けはプレーンテキスト。編集中の通常の入力はブラウザとIMEへ委ねる。
 edit.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing&&!composing){e.preventDefault();document.execCommand('insertText',false,'\n');}});

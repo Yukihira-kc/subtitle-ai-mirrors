@@ -44,7 +44,7 @@ function desk(mode='complete-ai', capability=true, savedVersion, comparisonLogAv
     },
     draw(){}, watchDesk(){}, addEventListener(){}, setDeskRecognitionBusy(){},
     publishBox(box){ box.forReview=mode==='complete-ai'; return !!(box.audioRange||box.audio); },
-    deskAudioUpload:{append(session,start,pcm){ captures.push({session,start,pcm}); }},
+    deskAudioUpload:{append(session,start,pcm,startsRun){ captures.push({session,start,pcm,startsRun}); }},
     DeskLeadingSilence: class {
       length=0;
       append(block) { this.length+=block.length; }
@@ -520,6 +520,7 @@ test('Azure 完全AIは時刻の再計算・別発話をまたいでも原音先
   await app.page.stop();
   assert.deepEqual(ranges(app),[['第一',0,rate],['第二',rate,28800],['',28800,32000]]);
   assert.deepEqual(app.captures.map(c=>[c.session,c.start]),[['desk-page',0],['desk-page',rate]]);
+  assert.deepEqual(app.captures.map(c=>c.startsRun),[true,false]);
   const pcm=Buffer.concat(app.captures.map(c=>Buffer.from(c.pcm.buffer)));
   const clips=app.boxes.map(b=>pcm.subarray(2*b.audioRange.start,2*b.audioRange.end));
   assert.ok(Buffer.concat(clips).equals(Buffer.concat([Buffer.from(first.buffer),Buffer.from(second.buffer)])));
@@ -548,6 +549,7 @@ test('停止・IME編集中は未送信の原稿を先に送ってから未割�
   assert.equal(app.boxes.length,2);
   app.page.begin();app.page.add(new Int16Array(37));await app.page.stop();
   assert.deepEqual(ranges(app).at(-1),['',16000,16037]);
+  assert.deepEqual(app.captures.map(c=>[c.start,c.startsRun]),[[0,true],[16000,true]]);
 });
 
 test('認識文が一切ない録音の停止と、停止後に原稿を消した場合も音を箱にする',async()=>{

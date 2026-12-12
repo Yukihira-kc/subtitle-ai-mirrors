@@ -126,7 +126,8 @@ module.exports = function installRooms(app, io, createRuntime) {
     }
     let clip;
     try {
-      clip=room.runtime.openClip(Number(req.params.clip),Number(req.query.version),raw,context,length);
+      clip=room.runtime.openClip(Number(req.params.clip),Number(req.query.version),raw,context,length,
+        req.query.compact === '1');
     } catch (error) {
       if (error instanceof RangeError) return res.sendStatus(400);
       throw error;

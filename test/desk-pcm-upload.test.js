@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const DeskPcmUpload = require('../public/desk-pcm-upload');
+const DeskAudioJournal = require('../public/desk-audio-journal');
 
 function uploader(call, recovered={chunks:[],boxes:[]}) {
   const errors=[];
@@ -74,4 +75,30 @@ test('an earlier recording orphan keeps its place ahead of a later recovered dra
   ]}),{chunks:[],boxes:[box]});
   const restored=await upload.restore('current');
   assert.deepEqual(restored.map(b=>[b.audioRange.session,b.text]),[['older',''],['newer','後の原稿']]);
+});
+
+test('restart markers survive a reload, F12 splitting a block, and a lost upload acknowledgement',async()=>{
+  const chunks=[];
+  const journal=new DeskAudioJournal('restart');
+  journal.transaction=async(_,__,write)=>write({objectStore:()=>({put:value=>chunks.push(value)})});
+  const original=uploader().upload;
+  original.journal=journal;
+  for(const start of [0,4,8,12])original.append('mic',start,new Int16Array(4),start!==4);
+  assert.deepEqual(chunks.map(c=>c.startsRun),[true,false,true,true]);
+  const calls=[];
+  const {upload}=uploader(async(name,data)=>{
+    if(name==='deskPcmState')return {ok:true,sessions:[{session:'mic',end:3,assigned:0}]};
+    calls.push(data);
+    if(calls.length===1)throw Error('ack lost');
+    return {ok:true,end:16};
+  },{chunks,boxes:[]});
+  await upload.restore('mic');
+  await upload.publish({audioRange:{session:'mic',end:10}},async({pcmTail})=>{
+    assert.equal(pcmTail.start,3);
+    assert.deepEqual(pcmTail.runStarts,[8]);
+    return {pcmEnd:10};
+  });
+  await assert.rejects(upload.flush('mic',16),/ack lost/);
+  await upload.flush('mic',16);
+  assert.deepEqual(calls.map(c=>[c.start,c.runStarts]),[[10,[12]],[10,[12]]]);
 });

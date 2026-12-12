@@ -765,3 +765,55 @@ test('8 MiBを超える発言もひとつの箱で原音・通常再生と原稿
   }
   assert.deepEqual(await app.geminiCalls(),[]);
 });
+
+test('校閲の通常再生だけ完全無音を転送前に短縮し、F2・保存原音・Gemini入力を維持する',async t=>{
+  const app=await startServer(t);
+  const room=await app.room('通常再生の転送',{mode:'complete-ai'});
+  const [desk,editor]=await Promise.all([app.connect(room),app.connect(room)]);
+  await joinGeminiDesk(desk);
+  await call(editor,'joinReviewer',reviewer);
+  const session='compact-test';
+  const pcm=Buffer.alloc(2*(192000+16000+2));
+  pcm.writeInt16LE(1,0);
+  pcm.writeInt16LE(-1,2*192001);
+  pcm.fill(27,2*192002);
+  // Repeat an acknowledged prefix, then overlap it with the next upload.
+  for(const [start,stop] of [[0,24000],[0,24000],[23500,192000],[192000,pcm.length/2]]) {
+    const result=await call(desk,'deskPcm',{session,start,pcm:pcm.subarray(2*start,2*stop)});
+    assert.equal(result.end,stop);
+  }
+  const delivered=waitForBox(editor,box=>box.id===1 && box.delivered);
+  const published=await call(desk,'publishBox',{key:'clip1',version:1,forReview:true,text:'一番',
+    audioRange:{session,start:0,end:pcm.length/2,playStart:0,silenceOnly:false}});
+  assert.equal(published.ok,true);
+  await delivered;
+  const path=app.url+'/ai/api/rooms/'+room.room.id+'/clips/';
+  const headers=authorization(room.token);
+  const fetchWav=async (id,view='',range)=>{
+    const response=await fetch(path+id+'?version=1'+view,
+      {headers:range?{...headers,Range:range}:headers});
+    assert.equal(response.status,range?206:200);
+    return {bytes:Buffer.from(await response.arrayBuffer()),range:response.headers.get('content-range')};
+  };
+  const original=(await fetchWav(1)).bytes;
+  assert.deepEqual(original.subarray(44),pcm);
+  const expected=Buffer.concat([original.subarray(0,44+2*3201),pcm.subarray(2*192001)]);
+  expected.writeUInt32LE(expected.length-8,4);
+  expected.writeUInt32LE(expected.length-44,40);
+  const normal=await fetchWav(1,'&compact=1','bytes=0-65579');
+  assert.deepEqual(normal.bytes,expected);
+  assert.equal(normal.range,'bytes 0-'+(expected.length-1)+'/'+expected.length);
+  // Includes both sides of the splice, beginning and ending on odd byte boundaries.
+  const partial=await fetchWav(1,'&compact=1','bytes=6443-6452');
+  assert.deepEqual(partial.bytes,expected.subarray(6443,6453));
+  for(const extra of ['&context=1&compact=1','&raw=1&compact=1','']){
+    assert.deepEqual((await fetchWav(1,extra)).bytes,original);
+  }
+  assert.equal((await fetch(path+'1?version=1&compact=1')).status,403);
+  const legacy=waitForBox(editor,box=>box.id===2 && box.delivered);
+  assert.equal((await call(desk,'publishBox',{key:'clip2',version:1,text:'二番',forReview:true,clip:original})).ok,true);
+  await legacy;
+  assert.deepEqual((await fetchWav(2,'&compact=1')).bytes,expected);
+  assert.deepEqual((await fetchWav(2)).bytes,original);
+  assert.deepEqual((await app.geminiCalls()).map(c=>c.digest),[sha256(original),sha256(original)]);
+});

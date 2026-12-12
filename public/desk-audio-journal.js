@@ -66,7 +66,7 @@ class DeskAudioJournal {
     });
   }
 
-  putPcm(session, start, pcm) {
+  putPcm(session, start, pcm, startsRun=false) {
     if (typeof session !== 'string' || !session ||
         !Number.isSafeInteger(start) || start < 0 || !(pcm instanceof Int16Array) ||
         pcm.length === 0 || !Number.isSafeInteger(start + pcm.length)) {
@@ -74,7 +74,7 @@ class DeskAudioJournal {
     }
     const samples = pcm.slice();
     return this.transaction('pcm', 'readwrite', tx => {
-      tx.objectStore('pcm').put({session, start, pcm: samples}, [session, start + samples.length]);
+      tx.objectStore('pcm').put({session, start, pcm: samples, startsRun}, [session, start + samples.length]);
     });
   }
 

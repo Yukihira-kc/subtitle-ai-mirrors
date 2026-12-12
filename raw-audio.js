@@ -4,6 +4,7 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const {Readable} = require('node:stream');
+const {ZeroIndex} = require('./review-audio');
 
 const rate = 16000;
 const maxChunkBytes = 1024 * 1024;
@@ -89,10 +90,15 @@ function waveDescriptor(handle, start, end) {
   };
 }
 
-function validateChunk(session,start,pcm) {
+function validateChunk(session,start,pcm,runStarts=[]) {
   if (!validSession(session) || !Number.isSafeInteger(start) || start < 0 ||
       !Buffer.isBuffer(pcm) || !pcm.length || pcm.length % 2 || pcm.length > maxChunkBytes) {
     throw audioError('録音データの形式または送信サイズを確認してください。');
+  }
+  const end = start + pcm.length/2;
+  if (!Array.isArray(runStarts) || runStarts.some((at,i) =>
+      !Number.isSafeInteger(at) || at < start || at >= end || (i && at <= runStarts[i-1]))) {
+    throw audioError('録音の再開位置を確認してください。');
   }
 }
 
@@ -102,9 +108,9 @@ function createRawAudioStore() {
   let disposed = false;
   let used = 0;
 
-  async function append(session, start, pcm) {
+  async function append(session, start, pcm, runStarts=[]) {
     if (disposed) throw audioError('ルームが終了しました。');
-    validateChunk(session,start,pcm);
+    validateChunk(session,start,pcm,runStarts);
     if (busy) throw audioError('録音を保存中です。再送してください。', true);
     let recording = recordings.get(session);
     const previousEnd = recording?.end || 0;
@@ -122,7 +128,7 @@ function createRawAudioStore() {
     reservedBytes += extra;
     try {
       if (!recording) {
-        recording = {...await newFile(), end:0, assigned:0};
+        recording = {...await newFile(), end:0, assigned:0, runStarts:[], zeros:new ZeroIndex()};
         if (disposed) {
           await closeFile(recording);
           throw audioError('ルームが終了しました。');
@@ -140,6 +146,12 @@ function createRawAudioStore() {
         n += bytesWritten;
       }
       if (disposed) throw audioError('ルームが終了しました。');
+      // Commit metadata for the newly accepted samples only. A retry of an
+      // already stored prefix cannot change a replay in progress.
+      if (extra) {
+        recording.zeros.append(pcm.subarray(overlapBytes));
+        for (const at of runStarts) if (at >= previousEnd) recording.runStarts.push(at);
+      }
       used += extra;
       recording.end += extra / 2;
       return recording.end;
@@ -184,8 +196,17 @@ function createRawAudioStore() {
     contextWave(range, length) {
       const recording = recordings.get(range.session);
       if (!recording || range.end <= range.playStart) return null;
-      const start = Math.max(0, range.playStart - rate/2);
+      let start = Math.max(0, range.playStart - rate/2);
       let end = Math.min(recording.end, range.end + rate/2);
+      // A desk page keeps the same PCM file across stop/start. Restrict only
+      // the added context; the desk may have deliberately joined two takes.
+      for (const at of recording.runStarts) {
+        if (at <= range.playStart) start = Math.max(start, at);
+        else if (at >= range.end) {
+          end = Math.min(end, at);
+          break;
+        }
+      }
       if (length !== undefined) {
         // The first HTTP range snapshots the available trailing context. Keep
         // its RIFF header and sample range stable as the live recording grows.
@@ -195,9 +216,14 @@ function createRawAudioStore() {
       }
       return waveDescriptor(recording.handle, start, end);
     },
-    wave(range, raw = false) {
+    wave(range, raw = false, compact = false) {
       const recording = recordings.get(range.session);
-      return recording ? waveDescriptor(recording.handle, raw ? range.start : range.playStart, range.end) : null;
+      if (!recording) return null;
+      const start = raw ? range.start : range.playStart;
+      const wav = waveDescriptor(recording.handle, start, range.end);
+      return wav && compact && !raw
+        ? recording.zeros.compact(wav, waveHeader(wav.length - 44), start, range.end)
+        : wav;
     },
     dispose() {
       if (disposed) return;

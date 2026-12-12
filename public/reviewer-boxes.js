@@ -74,37 +74,38 @@ window.ReviewerBoxes = {
       const chunkBytes = 64 * 1024;
       const scheduled = [];
       const silence = current.tempo ? new ReviewerSilence(16000) : null;
+      function schedule(channel, final) {
+        if (current.tempo) channel = current.tempo.push(silence.push(channel,final),final);
+        if (!channel.length) return;
+        const buffer = context.createBuffer(1,channel.length,16000);
+        buffer.copyToChannel(channel,0);
+        const start = Math.max(context.currentTime,nextStart);
+        scheduled.push(startBuffer(current,buffer,start));
+        nextStart = start+buffer.duration;
+      }
       do {
         const headerBytes = position === 0 ? 44 : 0;
         const until = position + chunkBytes + headerBytes - 1;
-        // The recording may keep growing during replay. Pin the original WAV length
-        // so every HTTP byte range belongs to the same playback window.
-        const chunkUrl = current.withContext && length !== undefined ? url+'&length='+length : url;
-        const response = await fetch(chunkUrl,{...options,
-          headers:{...options.headers,Range:'bytes='+position+'-'+until}});
-        const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
-        if (response.status !== 206 || !range || Number(range[1]) !== position ||
-            (length !== undefined && length !== Number(range[3]))) throw new Error('Unexpected clip range');
-        length = Number(range[3]);
-        const bytes = new DataView(await response.arrayBuffer());
+        let part;
+        try {
+          part = await fetchReviewAudio(url,options,{
+            first:position,last:until,length,context:current.withContext
+          });
+        } catch (error) {
+          if (active !== current) return;
+          // Even after retries fail, let the already received audio finish.
+          if (position && current.tempo) schedule(new Float32Array(0),true);
+          await Promise.all(scheduled);
+          throw error;
+        }
         if (active !== current) return;
-        if (bytes.byteLength !== Number(range[2])-position+1 || bytes.byteLength <= headerBytes ||
-            (bytes.byteLength-headerBytes)%2) throw new Error('Incomplete recording');
+        length = part.length;
+        const bytes = part.bytes;
         const samples = (bytes.byteLength-headerBytes)/2;
-        let channel = new Float32Array(samples);
+        const channel = new Float32Array(samples);
         for (let i=0;i<samples;i++) channel[i] = bytes.getInt16(headerBytes+2*i,true)/32768;
         position += bytes.byteLength;
-        if (current.tempo) {
-          const final = position === length;
-          channel = current.tempo.push(silence.push(channel,final),final);
-        }
-        if (channel.length) {
-          const buffer = context.createBuffer(1,channel.length,16000);
-          buffer.copyToChannel(channel,0);
-          const start = Math.max(context.currentTime,nextStart);
-          scheduled.push(startBuffer(current,buffer,start));
-          nextStart = start+buffer.duration;
-        }
+        schedule(channel,position === length);
         if (scheduled.length >= 3) await scheduled.shift();
         if (active !== current) return;
       } while (position < length);
@@ -132,8 +133,7 @@ window.ReviewerBoxes = {
     }
 
     // A legacy clip is downloaded once. Firefox preserves pitch natively.
-    async function playLegacy(response,current,fast) {
-      let blob = await response.blob();
+    async function playLegacy(blob,current,fast) {
       if (fast && active === current) blob = await shortenLegacyWav(blob);
       if (active !== current) return;
       const url = URL.createObjectURL(blob);
@@ -184,14 +184,13 @@ window.ReviewerBoxes = {
         const token = connection.token();
         const options = {headers:token ? {Authorization:'Bearer '+token} : {},
           cache:'no-store', signal:current.controller.signal};
-        const view = raw ? '&raw=1' : contextual ? '&context=1' : '';
+        const view = normal ? '&compact=1' : raw ? '&raw=1' : contextual ? '&context=1' : '';
         const url = connection.url+'/ai/api/rooms/'+room+'/clips/'+id+'?version='+version+view;
         if (card.box.rawAudio) {
           await playRecording(url,options,current);
         } else {
-          const response = await fetch(url,options);
-          if (!response.ok) throw new Error('Clip unavailable');
-          await playLegacy(response,current,normal);
+          const blob = await fetchReviewAudio(url,options);
+          await playLegacy(blob,current,normal);
         }
         if (active === current) stopAudio();
       } catch (_) {
@@ -290,12 +289,15 @@ window.ReviewerBoxes = {
       return box?.delivered && !box.acquired && (box.aiStatus==='ready' || box.aiStatus==='audio-only') ? box : null;
     }
 
+    let queued = null;
     function refreshControls() {
       if (!enabled) return;
-      takeButton.disabled = !!taking || !actions.available() || !nextBox();
-      const box = cards.get(lastId)?.box;
-      replayButton.disabled = !actions.available() || !box?.audio;
-      replayButton.title = box?.rawAudio ? '直近の箱を前後0.5秒の範囲も含めて等倍で再生' : '直近の箱を等倍で再生';
+      const request = taking || queued;
+      takeButton.disabled = !!request || (!actions.available() && !actions.pendingSendId()) || !nextBox();
+      const box = cards.get(request?.id ?? lastId)?.box;
+      replayButton.disabled = (!request && !actions.available()) || !box?.audio;
+      replayButton.title = request ? '箱 '+request.id+' を取得後に等倍で再生' :
+        box?.rawAudio ? '直近の箱を前後0.5秒の範囲も含めて等倍で再生' : '直近の箱を等倍で再生';
     }
 
     function positionWorkingBox(align) {
@@ -350,26 +352,61 @@ window.ReviewerBoxes = {
     function disconnect() {
       stopAudio();
       if (taking) clearTimeout(taking.timer);
+      queued = null;
       taking = null;
       setWorkingBox(null);
     }
 
+    function unlockOutput() {
+      // Unlock Firefox playback while the key or button gesture is active.
+      try { openOutput().catch(()=>{}); } catch (_) {}
+    }
+
     function replay() {
-      if (enabled && !replayButton.disabled) playClip(cards.get(lastId),'context',false);
+      if (!enabled || replayButton.disabled) return;
+      const request = taking || queued;
+      if (request) {
+        // F2 replaces normal autoplay for this request, never replay the preceding box.
+        stopAudio();
+        unlockOutput();
+        request.playback = 'context';
+        acquired.textContent = '箱 '+request.id+' を取得後に等倍で再生します。';
+      } else playClip(cards.get(lastId),'context',false);
     }
 
     function takeNext() {
       if (!enabled || takeButton.disabled) return;
       const box = nextBox();
       if (!box) return;
-      const request = {id:box.id,autoplay:autoplay.checked && box.audio,focus:document.activeElement};
-      if (request.autoplay) {
-        // Unlock Firefox playback while the key or button gesture is active.
-        try { openOutput().catch(()=>{}); } catch (_) {}
+      const request = {id:box.id,version:box.version,sendId:actions.pendingSendId(),
+        playback:autoplay.checked && box.audio ? 'normal' : null,focus:document.activeElement};
+      if (request.playback) unlockOutput();
+      if (request.sendId) {
+        queued = request;
+        acquired.textContent = '送出後に箱 '+box.id+' を取得します。';
+        refreshControls();
+      } else if (actions.available()) startTake(request);
+    }
+
+    // Only the original send-all acknowledgement can release one reserved F1.
+    function finishQueued(acceptedSendId = null) {
+      if (!queued) return;
+      const request = queued;
+      queued = null;
+      const box = nextBox();
+      if (request.sendId === acceptedSendId && actions.available() &&
+          box?.id === request.id && box.version === request.version) {
+        startTake(request);
+      } else {
+        acquired.textContent = '箱 '+request.id+' の取得予約を取り消しました。';
+        refreshControls();
       }
+    }
+
+    function startTake(request) {
       taking = request;
       refreshControls();
-      acquired.textContent = '箱 '+box.id+' を取得中…';
+      acquired.textContent = '箱 '+request.id+' を取得中…';
       // Retrying exactly this ID also covers a lost acknowledgement after acquisition.
       async function send() {
         if (taking !== request) return;
@@ -397,7 +434,7 @@ window.ReviewerBoxes = {
             selection.removeAllRanges();
             selection.addRange(range);
           }
-          if (request.autoplay && result.box.audio) playClip(cards.get(lastId),'normal',false);
+          if (request.playback && result.box.audio) playClip(cards.get(lastId),request.playback,false);
         } else acquired.textContent = result?.error || '取得できませんでした。';
         refreshControls();
       }
@@ -433,6 +470,6 @@ window.ReviewerBoxes = {
         refreshControls();
       }
     }
-    return {load,update,disconnect,takeNext,replay,refreshControls,get enabled(){return enabled;}};
+    return {load,update,disconnect,takeNext,replay,finishQueued,refreshControls,get enabled(){return enabled;}};
   },
 };

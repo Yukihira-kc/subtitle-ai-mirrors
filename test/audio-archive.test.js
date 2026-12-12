@@ -150,6 +150,42 @@ test('an inline upload must be authorized, bounded and attached to a matching bo
   assert.deepEqual((await other('deskPcmState',{})).sessions,[{session:'a',end:1,assigned:0}]);
 });
 
+test('F2 padding stops at a recording break on the same page, including F12 uploads and retries',async t=>{
+  const {boxes,connect}=fixture(t), desk=connect('d');
+  await desk('joinDesk',{});
+  const one=Buffer.alloc(32000,1), two=Buffer.alloc(32000,2), three=Buffer.alloc(32000,3);
+  const upload={session:'a',start:0,pcm:Buffer.concat([one,two]),runStarts:[16000]};
+  for(const runStarts of [[-1],[0.5],[32000],[16000,16000],[3,1],1]){
+    assert.equal((await desk('deskPcm',{...upload,runStarts})).ok,false);
+  }
+  assert.equal((await desk('deskPcm',upload)).ok,true);
+  assert.equal((await desk('deskPcm',upload)).ok,true);
+  assert.equal((await desk('publishBox',box('one',0,16000))).ok,true);
+  assert.equal((await desk('publishBox',box('two',16000,32000))).ok,true);
+  const oldLength=boxes.openClip(2,1,false,true).length;
+  const third={...box('three',32000,48000),pcmTail:{start:32000,pcm:three,runStarts:[32000]}};
+  assert.equal((await desk('publishBox',third)).ok,true);
+  assert.equal((await desk('publishBox',third)).ok,true);
+  for(const [i,pcm] of [one,two,three].entries()){
+    const f2=await buffer(boxes.openClip(i+1,1,false,true).stream());
+    assert.deepEqual(f2.subarray(44),pcm);
+    assert.deepEqual(await boxes.readAiClip(i+1,1),f2);
+  }
+  assert.equal(boxes.openClip(2,1,false,true,oldLength).length,oldLength);
+  assert.throws(()=>boxes.openClip(2,1,false,true,oldLength+2),RangeError);
+});
+
+test('a deliberate cross-run box keeps both takes but excludes earlier and later takes from F2',async t=>{
+  const {boxes,connect}=fixture(t), desk=connect('d');
+  await desk('joinDesk',{});
+  const pcm=Buffer.from(Array.from({length:80},(_,i)=>i));
+  assert.equal((await desk('deskPcm',{session:'a',start:0,pcm,runStarts:[10,20,30]})).ok,true);
+  assert.equal((await desk('publishBox',box('before',0,15))).ok,true);
+  assert.equal((await desk('publishBox',box('joined',15,25))).ok,true);
+  assert.deepEqual((await buffer(boxes.openClip(2,1,false,true).stream())).subarray(44),pcm.subarray(20,60));
+  assert.deepEqual((await boxes.readAiClip(2,1)).subarray(44),pcm.subarray(30,50));
+});
+
 test('context replay includes up to half a second on each side, freezes byte ranges, and never changes the AI WAV',async t=>{
   const {boxes,connect}=fixture(t), desk=connect('d');
   await desk('joinDesk',{});
@@ -198,4 +234,25 @@ test('no-context legacy WAVs and unplayable text-only or silent boxes keep their
   assert.equal((await desk('publishBox',box('quiet',0,16000,0,'',{silenceOnly:true}))).ok,true);
   assert.equal(boxes.openClip(2,1,false,true),null);
   assert.equal(boxes.openClip(3,1,false,true),null);
+});
+
+test('compact ranges measure zero runs only within the box and never lose a one-bit signal',async t=>{
+  const {boxes,connect}=fixture(t), desk=connect('d');
+  await desk('joinDesk',{});
+  const pcm=Buffer.alloc(2*80002);
+  pcm.writeInt16LE(1, 32000*2);
+  pcm.writeInt16LE(-1, 48000*2);
+  await desk('deskPcm',{session:'a',start:0,pcm});
+  const playback=async id=>buffer(boxes.openClip(id,1,false,false,undefined,true).stream());
+  // Exactly 15999 zeroes here. Neither the skipped prefix nor the next box counts.
+  await desk('publishBox',box('one',0,16000,1));
+  assert.deepEqual((await playback(1)).subarray(44),pcm.subarray(2,32000));
+  await desk('publishBox',box('two',16000,80002));
+  const result=await playback(2);
+  const expected=Buffer.concat([Buffer.alloc(6400),pcm.subarray(64000,96002),Buffer.alloc(6400)]);
+  assert.deepEqual(result.subarray(44),expected);
+  assert.equal(result.readUInt32LE(40),expected.length);
+  await desk('deskPcm',{session:'a',start:80002,pcm:Buffer.alloc(30000)});
+  assert.deepEqual(await playback(2),result);
+  assert.deepEqual((await boxes.readAiClip(2,1)).subarray(44),pcm.subarray(32000));
 });

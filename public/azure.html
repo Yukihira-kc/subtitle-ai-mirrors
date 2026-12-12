@@ -76,7 +76,7 @@
 
 const $=id=>document.getElementById(id);
 
-</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-1"></script><script src="/desk-pcm-upload.js?v=continuity-1"></script><script src="/desk-room.js?v=gemini-key-check-2"></script><script src="/speech-usage.js"></script><script src="/azure-final-flash.js"></script><script>
+</script><script src="/mirror-config.js"></script><script src="/socket.io.min.js"></script><script src="/connection.js?v=complete-ai"></script><script src="/room-client.js?v=continuity-1"></script><script src="/gemini-dictionary.js?v=desk-key-1"></script><script src="/desk-leading-silence.js?v=continuity-1"></script><script src="/desk-audio-journal.js?v=continuity-2"></script><script src="/desk-pcm-upload.js?v=continuity-2"></script><script src="/desk-room.js?v=gemini-key-check-2"></script><script src="/speech-usage.js"></script><script src="/azure-final-flash.js"></script><script>
 const editor=$('pool');
 let composing=false,confirmedValue='',marks=[],pending=[],editStart=0;
 const finalFlash=window.AzureFinalFlash && new window.AzureFinalFlash(editor,$('azure-final-ink'),()=>({marks,composing}));
@@ -414,7 +414,7 @@ function captureBlock(run,block){
  if(!block.length)return;
  if(run.silence){
   run.silence.append(block);
-  deskAudioUpload.append(recordingKey,total,block);
+  deskAudioUpload.append(recordingKey,total,block,total===run.start);
  }else{
   blockStarts.push(total);pcm.push(block);
  }

@@ -2,6 +2,7 @@
 const {boxRecognition} = require('./comparison-log');
 const {Readable} = require('node:stream');
 const {createRawAudioStore} = require('./raw-audio');
+const {compactLegacy} = require('./review-audio');
 
 const maxClipBytes = 8 * 1024 * 1024;
 const totalLimit = 96 * 1024 * 1024;
@@ -53,7 +54,7 @@ module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDe
         return reply({ok:false,retryable:false,error:'デスクでGemini APIキーを設定してください。'});
 
       if (pcmTail != null) {
-        recordings.validateChunk(range.session,pcmTail.start,pcmTail.pcm);
+        recordings.validateChunk(range.session,pcmTail.start,pcmTail.pcm,pcmTail.runStarts);
         const tailEnd = pcmTail.start + pcmTail.pcm.length/2;
         if (pcmTail.start > range.end || tailEnd < range.end ||
             (box && tailEnd > recordings.end(range.session))) {
@@ -65,7 +66,7 @@ module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDe
         const pending = recordings.pendingWrite();
         if (pending) await pending;
         if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
-        await recordings.append(range.session,pcmTail.start,pcmTail.pcm);
+        await recordings.append(range.session,pcmTail.start,pcmTail.pcm,pcmTail.runStarts);
         if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
       }
       if (!box) {
@@ -120,15 +121,18 @@ module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDe
       const wav = recordings.wave(box.audioRange);
       return wav && wav.length <= maxClipBytes ? wav.buffer() : null;
     },
-    openClip(id, version, raw=false, context=false, length) {
+    openClip(id, version, raw=false, context=false, length, compact=false) {
       const box = findVersion(id,version);
+      const normalReview = ai && compact && !raw && !context;
       if (box?.audioRange) {
         if (context && !raw) return recordings.contextWave(box.audioRange,length);
-        return recordings.wave(box.audioRange,raw);
+        return recordings.wave(box.audioRange,raw,normalReview);
       }
       const clip = box?.clip;
-      return clip ? {length:clip.length, stream:(first=0,last=clip.length-1)=>
-        Readable.from([clip.subarray(first,last+1)])} : null;
+      if (!clip) return null;
+      const source = {length:clip.length, stream:(first=0,last=clip.length-1)=>
+        Readable.from([clip.subarray(first,last+1)])};
+      return normalReview ? compactLegacy(clip, source) : source;
     },
     dispose() { recordings?.dispose(); for (const box of byId.values()) release(box); byId.clear(); byKey.clear(); },
     connect(socket) {
@@ -155,7 +159,7 @@ module.exports = function createBoxes(broadcast, {mode='standard', ai, canJoinDe
           if (typeof reply !== 'function') return;
           if (desk !== socket.id) return reply({ok:false,error:'デスクの接続を確認してください'});
           try {
-            const end = await recordings.append(data?.session,data?.start,data?.pcm);
+            const end = await recordings.append(data?.session,data?.start,data?.pcm,data?.runStarts);
             reply({ok:true,end});
           } catch (error) { audioFailure(reply,error); }
         });
